@@ -1,5 +1,6 @@
 name: "Build artifacts"
 
+# PRs build only. main pushes, manual runs on main and release tags publish images.
 on:
   pull_request:
     branches:
@@ -8,6 +9,9 @@ on:
     types:
       - created
 
+  push:
+    branches:
+      - "main"
   workflow_dispatch:
 
 concurrency:
@@ -19,10 +23,15 @@ env:
   REGISTRY: public.ecr.aws/b2h7a5c4/chaintable
   IMAGE: op-reth
   DOCKERFILE: rust/op-reth/DockerfileOp
-  CHAINS: "hashkey ink lisk zora cyber"
+  # Trusted only for main and release tags.
+  AWS_ROLE_ARN: arn:aws:iam::294354037686:role/chaintable-optimism-ecr-public-publish
 
 jobs:
   build-artifacts:
+    if: |
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'release' && startsWith(github.ref, 'refs/tags/op-reth-v')) ||
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
     name: build-${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -55,12 +64,14 @@ jobs:
           fi
 
       - name: Configure AWS credentials
+        if: github.event_name != 'pull_request'
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
+        if: github.event_name != 'pull_request'
         uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
         with:
           registry-type: public
@@ -75,12 +86,13 @@ jobs:
           context: rust
           build-contexts: |
             superchain-registry=superchain-registry
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ matrix.arch }}-${{ env.REVISION }}
           provenance: false
 
 
   manifest:
+    if: github.event_name != 'pull_request'
     name: merge-manifest
     needs: build-artifacts
     runs-on: ubuntu2404-linux-x86-64-16c
@@ -106,7 +118,7 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
@@ -117,7 +129,7 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Merge manifest and alias per-chain writers
+      - name: Merge manifest
         run: |
           docker pull --platform=linux/amd64 ${REGISTRY}/${IMAGE}:amd64-${REVISION}
           docker pull --platform=linux/arm64 ${REGISTRY}/${IMAGE}:arm64-${REVISION}
@@ -127,12 +139,5 @@ jobs:
           if [[ "${{ github.event_name }}" == "release" ]]; then
             docker buildx imagetools create --tag ${REGISTRY}/${IMAGE}:latest ${REGISTRY}/${IMAGE}:${REVISION}
           fi
-          # 各链 writer 别名(同 digest,多名)
-          for c in ${CHAINS}; do
-            docker buildx imagetools create --tag ${REGISTRY}/${c}-writer:${REVISION} ${REGISTRY}/${IMAGE}:${REVISION}
-            if [[ "${{ github.event_name }}" == "release" ]]; then
-              docker buildx imagetools create --tag ${REGISTRY}/${c}-writer:latest ${REGISTRY}/${IMAGE}:${REVISION}
-            fi
-          done
           docker rmi ${REGISTRY}/${IMAGE}:amd64-${REVISION}
           docker rmi ${REGISTRY}/${IMAGE}:arm64-${REVISION}
