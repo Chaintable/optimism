@@ -10,7 +10,7 @@ use op_alloy_consensus::{
 };
 use reth_chain_state::CanonStateSubscriptions;
 use reth_optimism_primitives::DepositReceipt;
-use reth_primitives_traits::{SignedTransaction, SignerRecoverable, WithEncoded};
+use reth_primitives_traits::{SignedTransaction, WithEncoded};
 use reth_rpc_eth_api::{
     EthApiTypes as _, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore, RpcReceipt,
     TxInfoMapper,
@@ -79,6 +79,13 @@ where
         Ok(hash)
     }
 
+    /// UPSTREAM-MIRROR(override): reth@op-v2.8.1-1
+    /// `reth_rpc_eth_api::helpers::EthTransactions::send_raw_transaction_sync`
+    ///
+    /// Derived from the upstream default: the timeout computation is taken verbatim and the
+    /// wait loop is extended to also resolve the receipt from a flashblock. Re-derive on any
+    /// change to the default body.
+    ///
     /// Decodes and recovers the transaction and submits it to the pool.
     ///
     /// And awaits the receipt, checking both canonical blocks and flashblocks for faster
@@ -164,6 +171,10 @@ where
     ///
     /// With flashblocks, we should also lookup the pending block for the transaction
     /// because this is considered confirmed/mined.
+    /// UPSTREAM-MIRROR(override): reth@op-v2.8.1-1
+    /// `reth_rpc_eth_api::helpers::EthTransactions::transaction_receipt`
+    ///
+    /// Extends the upstream default with a flashblock receipt lookup.
     fn transaction_receipt(
         &self,
         hash: B256,
@@ -183,8 +194,10 @@ where
                     return Ok(Some(receipt));
                 }
             }
-            let Some((tx, meta, receipt, all_receipts)) = tx_receipt else { return Ok(None) };
-            self.build_transaction_receipt(tx, meta, receipt, all_receipts).await.map(Some)
+            let Some((tx, meta, receipt, all_receipts, block)) = tx_receipt else {
+                return Ok(None);
+            };
+            self.build_transaction_receipt(tx, meta, receipt, all_receipts, block).await.map(Some)
         }
     }
 }
@@ -195,6 +208,11 @@ where
     OpEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
 {
+    /// UPSTREAM-MIRROR(override): reth@op-v2.8.1-1
+    /// `reth_rpc_eth_api::helpers::LoadTransaction::transaction_by_hash`
+    ///
+    /// Inserts a flashblock lookup between upstream's disk and pool lookups, and does not
+    /// reproduce upstream's leading RPC-cache lookup.
     async fn transaction_by_hash(
         &self,
         hash: B256,
@@ -208,9 +226,8 @@ where
             })
             .await?
         {
-            let transaction = tx
-                .try_into_recovered_unchecked()
-                .map_err(|_| EthApiError::InvalidTransactionSignature)?;
+            let transaction =
+                self.recover_mined_transaction(tx).map_err(Self::Error::from_eth_err)?;
 
             return Ok(Some(TransactionSource::Block {
                 transaction,

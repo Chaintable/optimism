@@ -33,6 +33,10 @@ abstract contract NetworkUpgradeTxns_TestInit is Test {
 /// @title NetworkUpgradeTxns_SerializeTxn_Test
 /// @notice Tests the `serializeTxn` function.
 contract NetworkUpgradeTxns_SerializeTxn_Test is NetworkUpgradeTxns_TestInit {
+    function setUp() public pure {
+        warmJsonCheatcodes();
+    }
+
     /// @notice Test that serializeTxn correctly serializes all fields with fuzzed inputs.
     function testFuzz_serializeTxn_succeeds(
         address _from,
@@ -47,11 +51,7 @@ contract NetworkUpgradeTxns_SerializeTxn_Test is NetworkUpgradeTxns_TestInit {
         vm.assume(bytes(_intent).length > 0);
 
         NetworkUpgradeTxns.NetworkUpgradeTxn memory txn = NetworkUpgradeTxns.NetworkUpgradeTxn({
-            intent: _intent,
-            from: _from,
-            to: _to,
-            gasLimit: _gasLimit,
-            data: _data
+            intent: _intent, from: _from, to: _to, gasLimit: _gasLimit, data: _data
         });
 
         string memory json = NetworkUpgradeTxns.serializeTxn(txn, 0);
@@ -74,11 +74,7 @@ contract NetworkUpgradeTxns_SerializeTxn_Test is NetworkUpgradeTxns_TestInit {
         vm.assume(bytes(_intent).length > 0);
 
         NetworkUpgradeTxns.NetworkUpgradeTxn memory txn = NetworkUpgradeTxns.NetworkUpgradeTxn({
-            intent: _intent,
-            from: _from,
-            to: _to,
-            gasLimit: _gasLimit,
-            data: _data
+            intent: _intent, from: _from, to: _to, gasLimit: _gasLimit, data: _data
         });
 
         string memory json1 = NetworkUpgradeTxns.serializeTxn(txn, 0);
@@ -104,11 +100,7 @@ contract NetworkUpgradeTxns_SerializeTxn_Test is NetworkUpgradeTxns_TestInit {
         vm.assume(bytes(_intent).length > 0);
 
         NetworkUpgradeTxns.NetworkUpgradeTxn memory txn = NetworkUpgradeTxns.NetworkUpgradeTxn({
-            intent: _intent,
-            from: _from,
-            to: _to,
-            gasLimit: _gasLimit,
-            data: _data
+            intent: _intent, from: _from, to: _to, gasLimit: _gasLimit, data: _data
         });
 
         string memory json1 = NetworkUpgradeTxns.serializeTxn(txn, _index1);
@@ -295,11 +287,7 @@ contract NetworkUpgradeTxns_Uncategorized_Test is NetworkUpgradeTxns_TestInit {
         pure
     {
         NetworkUpgradeTxns.NetworkUpgradeTxn memory txn = NetworkUpgradeTxns.NetworkUpgradeTxn({
-            intent: _intent,
-            from: _from,
-            to: _to,
-            gasLimit: _gasLimit,
-            data: _data
+            intent: _intent, from: _from, to: _to, gasLimit: _gasLimit, data: _data
         });
 
         assertEq(txn.intent, _intent);

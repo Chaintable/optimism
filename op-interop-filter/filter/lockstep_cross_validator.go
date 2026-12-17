@@ -7,14 +7,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ethereum/go-ethereum/log"
-
 	"github.com/ethereum-optimism/optimism/op-interop-filter/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 
 	"github.com/ethereum-optimism/optimism/op-core/interop"
 	messages "github.com/ethereum-optimism/optimism/op-core/interop/messages"
 	safety "github.com/ethereum-optimism/optimism/op-service/eth/safety"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 )
 
 // LockstepCrossValidator validates cross-chain executing messages and tracks
@@ -45,6 +44,10 @@ type LockstepCrossValidator struct {
 	// Single global cross-validated timestamp
 	crossValidatedTs atomic.Uint64
 	crossValidatedOK atomic.Bool
+
+	// advanceMu serializes validation passes with resets, so a pass that read
+	// pre-rewind ingester state cannot store its watermark after a reset.
+	advanceMu sync.Mutex
 
 	// Error state for validation failures
 	errMu sync.RWMutex
@@ -143,30 +146,29 @@ func (v *LockstepCrossValidator) CrossValidatedTimestamp() (uint64, bool) {
 }
 
 // ResetCrossValidatedTimestamp rewinds validation progress after a logs DB rewind.
+// It waits for any in-flight validation pass, which may have read pre-rewind state.
 func (v *LockstepCrossValidator) ResetCrossValidatedTimestamp(timestamp uint64) {
-	for {
-		current := v.crossValidatedTs.Load()
-		if v.crossValidatedOK.Load() && current <= timestamp {
-			return
-		}
-		if v.crossValidatedTs.CompareAndSwap(current, timestamp) {
-			v.crossValidatedOK.Store(true)
-			v.log.Info("Reset cross-validated timestamp", "timestamp", timestamp)
-			return
-		}
+	v.advanceMu.Lock()
+	defer v.advanceMu.Unlock()
+
+	if v.crossValidatedOK.Load() && v.crossValidatedTs.Load() <= timestamp {
+		return
 	}
+	v.storeCrossValidatedTimestamp(timestamp)
+	v.crossValidatedOK.Store(true)
+	v.log.Info("Reset cross-validated timestamp", "timestamp", timestamp)
 }
 
-// validateMessageTiming is a pure function that validates temporal constraints for cross-chain messages.
-// Parameters:
-//   - initTimestamp: when the initiating message was created
-//   - inclusionTimestamp: when the executing message is included
-//   - messageExpiryWindow: how long messages remain valid
-//   - timeout: optional max execution delay (0 = disabled)
-//   - execTimestamp: execution timestamp (only used if timeout > 0; must be >= initTimestamp)
+// validateMessageTiming validates temporal constraints for cross-chain messages.
 func validateMessageTiming(
+	ingester ChainIngester,
+	chainID eth.ChainID,
 	initTimestamp, inclusionTimestamp, messageExpiryWindow, timeout, execTimestamp uint64,
 ) error {
+	if !ingester.IsValidInitiatingTimestamp(initTimestamp) {
+		return fmt.Errorf("initiating message on chain %s at timestamp %d is not after the Lagoon activation block: %w",
+			chainID, initTimestamp, interop.ErrConflict)
+	}
 	// Rule 1: init must be strictly before inclusion
 	if initTimestamp >= inclusionTimestamp {
 		return fmt.Errorf("initiating message timestamp %d not before inclusion timestamp %d: %w",
@@ -223,8 +225,15 @@ func (v *LockstepCrossValidator) ValidateAccessEntry(
 		}
 	}
 
+	ingester, ok := v.chains[access.ChainID]
+	if !ok {
+		return fmt.Errorf("source chain %s: %w", access.ChainID, interop.ErrUnknownChain)
+	}
+
 	// Validate timing constraints (including timeout if set)
 	if err := validateMessageTiming(
+		ingester,
+		access.ChainID,
 		access.Timestamp,
 		execDescriptor.Timestamp,
 		v.messageExpiryWindow,
@@ -232,12 +241,6 @@ func (v *LockstepCrossValidator) ValidateAccessEntry(
 		execDescriptor.Timestamp,
 	); err != nil {
 		return err
-	}
-
-	// Check that the log exists on the source chain
-	ingester, ok := v.chains[access.ChainID]
-	if !ok {
-		return fmt.Errorf("source chain %s: %w", access.ChainID, interop.ErrUnknownChain)
 	}
 
 	query := messages.ContainsQuery{
@@ -261,6 +264,8 @@ func (v *LockstepCrossValidator) validateExecutingMessage(
 
 	// Validate timing constraints (no timeout for background validation)
 	if err := validateMessageTiming(
+		ingester,
+		execMsg.ChainID,
 		execMsg.Timestamp,
 		inclusionTimestamp,
 		v.messageExpiryWindow,
@@ -297,6 +302,9 @@ func (v *LockstepCrossValidator) runValidationLoop() {
 
 // advanceValidation tries to advance the cross-validated timestamp one step at a time.
 func (v *LockstepCrossValidator) advanceValidation() {
+	v.advanceMu.Lock()
+	defer v.advanceMu.Unlock()
+
 	// Stop if we've already hit a validation error
 	if v.Error() != nil {
 		return
@@ -319,7 +327,7 @@ func (v *LockstepCrossValidator) advanceValidation() {
 
 	// Lazy initialization: start from the configured start timestamp
 	if !v.crossValidatedOK.Load() {
-		v.crossValidatedTs.Store(v.startTimestamp)
+		v.storeCrossValidatedTimestamp(v.startTimestamp)
 		v.crossValidatedOK.Store(true)
 		v.log.Info("Cross-validator initialized", "startTimestamp", v.startTimestamp)
 		return
@@ -336,6 +344,14 @@ func (v *LockstepCrossValidator) advanceValidation() {
 			return
 		}
 
+		// Stop if an ingester hit an error (e.g. a reorg) mid-pass, so recovery
+		// waiting on advanceMu is not held up by work on a DB it will rewind.
+		for _, ingester := range v.chains {
+			if ingester.Error() != nil {
+				return
+			}
+		}
+
 		// Validate all messages at this timestamp across all chains
 		if err := v.validateTimestamp(nextTs); err != nil {
 			v.log.Error("Cross-validation failed", "timestamp", nextTs, "err", err)
@@ -344,11 +360,18 @@ func (v *LockstepCrossValidator) advanceValidation() {
 		}
 
 		// Advance
-		v.crossValidatedTs.Store(nextTs)
+		v.storeCrossValidatedTimestamp(nextTs)
 		currentTs = nextTs
 
 		v.log.Debug("Advanced cross-validated timestamp", "timestamp", nextTs)
 	}
+}
+
+// storeCrossValidatedTimestamp sets the cross-validated timestamp and reports it,
+// so a filter whose validation stalls shows it in its own metrics.
+func (v *LockstepCrossValidator) storeCrossValidatedTimestamp(timestamp uint64) {
+	v.crossValidatedTs.Store(timestamp)
+	v.metrics.RecordCrossUnsafeValidatedTimestamp(timestamp)
 }
 
 // validateTimestamp validates all executing messages with the given inclusion timestamp

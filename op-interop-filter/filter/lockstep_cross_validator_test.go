@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum-optimism/optimism/op-interop-filter/metrics"
@@ -15,6 +14,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-core/interop"
 	messages "github.com/ethereum-optimism/optimism/op-core/interop/messages"
 	safety "github.com/ethereum-optimism/optimism/op-service/eth/safety"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 )
 
 // Note: Test helpers (newTestCrossValidator, makeAccess, makeExecDescriptor) and
@@ -137,6 +137,108 @@ func TestCrossValidator_InitiatingMessageNotFound(t *testing.T) {
 	err := cv.ValidateAccessEntry(access, safety.LocalUnsafe, exec)
 	require.Error(t, err)
 	require.ErrorIs(t, err, interop.ErrConflict)
+}
+
+// TestCrossValidator_UsesSourceChainLagoonActivation checks the initiating message
+// against the activation of the chain that holds it. The source chain and the
+// destination chain activate Lagoon at different timestamps. A check against the
+// destination chain gives the wrong result in every subtest.
+func TestCrossValidator_UsesSourceChainLagoonActivation(t *testing.T) {
+	checksum := messages.MessageChecksum{0x01}
+	const (
+		preActivationTs  = uint64(102)
+		postActivationTs = uint64(104)
+		inclusionTs      = uint64(106)
+	)
+
+	// The source chain accepts initiating messages from postActivationTs onwards.
+	// The destination chain accepts none of the timestamps in this test.
+	newChains := func() (*mockChainIngester, *mockChainIngester, map[eth.ChainID]ChainIngester) {
+		source := newMockChainIngester()
+		source.SetFirstValidInitiatingTimestamp(postActivationTs)
+		source.AddLog(preActivationTs, 10, 0, checksum, messages.BlockSeal{})
+		source.AddLog(postActivationTs, 11, 0, checksum, messages.BlockSeal{})
+		source.SetLatestTimestamp(110)
+
+		destination := newMockChainIngester()
+		destination.SetFirstValidInitiatingTimestamp(1000)
+		destination.SetLatestTimestamp(110)
+
+		return source, destination, map[eth.ChainID]ChainIngester{
+			eth.ChainIDFromUInt64(testChainA): source,
+			eth.ChainIDFromUInt64(testChainB): destination,
+		}
+	}
+
+	addExecMsg := func(destination *mockChainIngester, initTs uint64, blockNum uint64) {
+		destination.AddExecMsg(IncludedMessage{
+			ExecutingMessage: &messages.ExecutingMessage{
+				ChainID:   eth.ChainIDFromUInt64(testChainA),
+				BlockNum:  blockNum,
+				LogIdx:    0,
+				Timestamp: initTs,
+				Checksum:  checksum,
+			},
+			InclusionBlockNum:  20,
+			InclusionTimestamp: inclusionTs,
+		})
+		destination.SetLatestTimestamp(110)
+	}
+
+	t.Run("access list rejects source message from the activation block", func(t *testing.T) {
+		_, _, chains := newChains()
+		cv := newTestCrossValidator(chains, testExpiryWindow, 105)
+
+		access := makeAccess(testChainA, preActivationTs, 10, 0, checksum)
+		exec := makeExecDescriptor(testChainB, inclusionTs, 0)
+
+		err := cv.ValidateAccessEntry(access, safety.LocalUnsafe, exec)
+		require.ErrorIs(t, err, interop.ErrConflict)
+		require.ErrorContains(t, err, "Lagoon activation")
+		require.ErrorContains(t, err, eth.ChainIDFromUInt64(testChainA).String())
+	})
+
+	t.Run("access list accepts source message the destination chain predates", func(t *testing.T) {
+		_, _, chains := newChains()
+		cv := newTestCrossValidator(chains, testExpiryWindow, 105)
+
+		access := makeAccess(testChainA, postActivationTs, 11, 0, checksum)
+		exec := makeExecDescriptor(testChainB, inclusionTs, 0)
+
+		require.NoError(t, cv.ValidateAccessEntry(access, safety.LocalUnsafe, exec))
+	})
+
+	t.Run("background validation rejects source message from the activation block", func(t *testing.T) {
+		_, destination, chains := newChains()
+		addExecMsg(destination, preActivationTs, 10)
+		cv := newTestCrossValidator(chains, testExpiryWindow, 105)
+
+		cv.advanceValidation() // Initialise at timestamp 105
+		cv.advanceValidation() // Validate the executing message included at timestamp 106
+
+		require.NotNil(t, cv.Error())
+		require.Contains(t, cv.Error().Message, "Lagoon activation")
+		require.Contains(t, cv.Error().Message, eth.ChainIDFromUInt64(testChainA).String())
+
+		ts, ok := cv.CrossValidatedTimestamp()
+		require.True(t, ok)
+		require.Equal(t, uint64(105), ts)
+	})
+
+	t.Run("background validation accepts source message the destination chain predates", func(t *testing.T) {
+		_, destination, chains := newChains()
+		addExecMsg(destination, postActivationTs, 11)
+		cv := newTestCrossValidator(chains, testExpiryWindow, 105)
+
+		cv.advanceValidation() // Initialise at timestamp 105
+		cv.advanceValidation() // Validate the executing message included at timestamp 106
+
+		require.Nil(t, cv.Error())
+
+		ts, ok := cv.CrossValidatedTimestamp()
+		require.True(t, ok)
+		require.Equal(t, uint64(110), ts)
+	})
 }
 
 // =============================================================================
@@ -393,6 +495,43 @@ func TestAdvanceValidation_AdvancesTimestamp(t *testing.T) {
 	require.Equal(t, uint64(103), ts)
 }
 
+// validatedTsMetrics records the last reported cross-validated timestamp.
+type validatedTsMetrics struct {
+	metrics.Metricer
+	ts uint64
+}
+
+func (m *validatedTsMetrics) RecordCrossUnsafeValidatedTimestamp(timestamp uint64) {
+	m.ts = timestamp
+}
+
+func TestAdvanceValidation_RecordsTimestampMetric(t *testing.T) {
+	mock := newMockChainIngester()
+	mock.SetReady(true)
+	mock.SetLatestTimestamp(100)
+
+	m := &validatedTsMetrics{Metricer: metrics.NoopMetrics}
+	cv := NewLockstepCrossValidator(
+		context.Background(),
+		testlog.Logger(t, log.LevelCrit),
+		m,
+		testExpiryWindow,
+		100,
+		time.Hour,
+		map[eth.ChainID]ChainIngester{eth.ChainIDFromUInt64(testChainA): mock},
+	)
+
+	cv.advanceValidation()
+	require.Equal(t, uint64(100), m.ts, "initialization is reported")
+
+	mock.SetLatestTimestamp(103)
+	cv.advanceValidation()
+	require.Equal(t, uint64(103), m.ts, "advance is reported")
+
+	cv.ResetCrossValidatedTimestamp(101)
+	require.Equal(t, uint64(101), m.ts, "rewind is reported")
+}
+
 func TestAdvanceValidation_StopsAtMinIngested(t *testing.T) {
 	mockA := newMockChainIngester()
 	mockB := newMockChainIngester()
@@ -566,6 +705,8 @@ func TestValidateMessageTiming(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := validateMessageTiming(
+				newMockChainIngester(),
+				eth.ChainIDFromUInt64(testChainA),
 				tt.initTimestamp,
 				tt.inclusionTimestamp,
 				tt.messageExpiryWindow,

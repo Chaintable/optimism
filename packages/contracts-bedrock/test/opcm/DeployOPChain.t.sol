@@ -24,6 +24,7 @@ import { Types } from "src/libraries/Types.sol";
 
 // Interfaces
 import { IOPContractsManagerV2 } from "interfaces/L1/opcm/IOPContractsManagerV2.sol";
+import { IBridgeHook } from "interfaces/L1/IBridgeHook.sol";
 import { IOPContractsManagerStandardValidator } from "interfaces/L1/IOPContractsManagerStandardValidator.sol";
 import { IOPContractsManagerContainer } from "interfaces/L1/opcm/IOPContractsManagerContainer.sol";
 import { IResourceMetering } from "interfaces/L1/IResourceMetering.sol";
@@ -47,13 +48,23 @@ contract DeployOPChain_TestBase is Test, FeatureFlags {
 
     // DeployImplementations default inputs.
     // - superchainConfigProxy is set during `setUp` since it is an output of DeploySuperchain.
-    uint256 withdrawalDelaySeconds = 100;
+    uint256 minWithdrawalDelaySeconds = 1;
+    uint256 maxWithdrawalDelaySeconds = 604800;
     uint256 minProposalSizeBytes = 126_000;
     uint256 challengePeriodSeconds = 86_400;
-    uint256 proofMaturityDelaySeconds = 400;
-    uint256 disputeGameFinalityDelaySeconds = 500;
+    // Implementation bounds admit the short per-chain delays used below.
+    uint256 minProofMaturityDelaySeconds = 1;
+    uint256 maxProofMaturityDelaySeconds = 604800;
+    uint256 minDisputeGameFinalityDelaySeconds = 1;
+    uint256 maxDisputeGameFinalityDelaySeconds = 302400;
 
     // DeployOPChain default inputs.
+    // - per-chain withdrawal delays, stored on the portal and the AnchorStateRegistry proxies.
+    //   Inside the standard range so the StandardValidator accepts the deployment, but not the
+    //   defaults, so the assertions prove the input landed.
+    uint256 proofMaturityDelaySeconds = 172_800;
+    uint256 disputeGameFinalityDelaySeconds = 86_400;
+    uint256 withdrawalDelaySeconds = 86_400;
     // - opcm is set during `setUp` since it is an output of DeployImplementations.
     address opChainProxyAdminOwner = makeAddr("opChainProxyAdminOwner");
     address systemConfigOwner = makeAddr("systemConfigOwner");
@@ -79,13 +90,18 @@ contract DeployOPChain_TestBase is Test, FeatureFlags {
     Claim cannonKonaAbsolutePrestate = Claim.wrap(0x035ef680a6fa34c50d8d8169075b5d133ecd7b38fe2b2a83cc76fc81ae5d7c52);
     // Arbitrary non-placeholder anchor root for the permissionless deploy tests.
     Proposal permissionlessAnchorRoot = Proposal({
-        root: Hash.wrap(0x02f4397b2de6fce03b3f9982378c2b4c4deff9c92c662dcc6f9643267aeb5e47),
-        l2SequenceNumber: 1234
+        root: Hash.wrap(0x02f4397b2de6fce03b3f9982378c2b4c4deff9c92c662dcc6f9643267aeb5e47), l2SequenceNumber: 1234
     });
     uint256 disputeMaxGameDepth = 73;
     uint256 disputeSplitDepth = 30;
     Duration disputeClockExtension = Duration.wrap(3 hours);
     Duration disputeMaxClockDuration = Duration.wrap(3.5 days);
+    // The ZK absolute prestate is a verification key; the tests only need it to be non-zero. The
+    // durations are the standard values, which the StandardValidator requires.
+    Claim zkAbsolutePrestate = Claim.wrap(keccak256("zkAbsolutePrestate"));
+    Duration zkMaxChallengeDuration = Duration.wrap(4 days);
+    Duration zkMaxProveDuration = Duration.wrap(3 days);
+    uint256 zkChallengerBond = 1 ether;
     address opcmAddr;
     ISuperchainConfig superchainConfig;
     bool useCustomGasToken = false;
@@ -103,20 +119,21 @@ contract DeployOPChain_TestBase is Test, FeatureFlags {
         // 1) DeploySuperchain
         DeploySuperchain.Output memory dso = deploySuperchain.run(
             DeploySuperchain.Input({
-                superchainProxyAdminOwner: superchainProxyAdminOwner,
-                guardian: guardian,
-                paused: paused
+                superchainProxyAdminOwner: superchainProxyAdminOwner, guardian: guardian, paused: paused
             })
         );
 
         // 2) DeployImplementations (produces OPCM)
         DeployImplementations.Output memory dio = deployImplementations.run(
             DeployImplementations.Input({
-                withdrawalDelaySeconds: withdrawalDelaySeconds,
+                minWithdrawalDelaySeconds: minWithdrawalDelaySeconds,
+                maxWithdrawalDelaySeconds: maxWithdrawalDelaySeconds,
                 minProposalSizeBytes: minProposalSizeBytes,
                 challengePeriodSeconds: challengePeriodSeconds,
-                proofMaturityDelaySeconds: proofMaturityDelaySeconds,
-                disputeGameFinalityDelaySeconds: disputeGameFinalityDelaySeconds,
+                minProofMaturityDelaySeconds: minProofMaturityDelaySeconds,
+                maxProofMaturityDelaySeconds: maxProofMaturityDelaySeconds,
+                minDisputeGameFinalityDelaySeconds: minDisputeGameFinalityDelaySeconds,
+                maxDisputeGameFinalityDelaySeconds: maxDisputeGameFinalityDelaySeconds,
                 mipsVersion: StandardConstants.MIPS_VERSION,
                 faultGameV2MaxGameDepth: 73,
                 faultGameV2SplitDepth: 30,
@@ -127,9 +144,7 @@ contract DeployOPChain_TestBase is Test, FeatureFlags {
                 l1ProxyAdminOwner: dso.superchainProxyAdmin.owner(),
                 challenger: challenger,
                 devFeatureBitmap: devFeatureBitmap,
-                sp1Verifier: DevFeatures.isDevFeatureEnabled(devFeatureBitmap, DevFeatures.ZK_DISPUTE_GAME)
-                    ? sp1Verifier
-                    : ISP1Verifier(address(0))
+                sp1Verifier: sp1Verifier
             })
         );
         opcmAddr = address(dio.opcmV2);
@@ -161,10 +176,17 @@ contract DeployOPChain_TestBase is Test, FeatureFlags {
             disputeClockExtension: disputeClockExtension,
             disputeMaxClockDuration: disputeMaxClockDuration,
             allowCustomDisputeParameters: false,
+            zkMaxChallengeDuration: zkMaxChallengeDuration,
+            zkMaxProveDuration: zkMaxProveDuration,
+            zkChallengerBond: zkChallengerBond,
             operatorFeeScalar: 0,
             operatorFeeConstant: 0,
             superchainConfig: superchainConfig,
-            useCustomGasToken: useCustomGasToken
+            useCustomGasToken: useCustomGasToken,
+            proofMaturityDelaySeconds: proofMaturityDelaySeconds,
+            disputeGameFinalityDelaySeconds: disputeGameFinalityDelaySeconds,
+            withdrawalDelaySeconds: withdrawalDelaySeconds,
+            bridgeHook: IBridgeHook(address(0))
         });
     }
 
@@ -193,6 +215,30 @@ contract DeployOPChain_Test is DeployOPChain_TestBase {
         // Basic non-zero and code checks are covered inside run->checkOutput.
         // Additional targeted assertions added below.
         _checkDeploymentAssertions(doo);
+    }
+
+    /// @notice Tests that a deploy leaves the portal without a bridge hook when the input uses
+    ///         address(0).
+    function test_run_noBridgeHook_succeeds() public {
+        assertEq(address(deployOPChainInput.bridgeHook), address(0), "input carries a hook");
+
+        DeployOPChain.Output memory doo = deployOPChain.run(deployOPChainInput);
+
+        assertEq(address(doo.optimismPortalProxy.bridgeHook()), address(0), "portal has a bridge hook");
+    }
+
+    /// @notice Tests that a bridge hook in the input is wired onto the portal by the initial
+    ///         OPCM deploy.
+    function test_run_bridgeHookSet_succeeds() public {
+        skipIfDevFeatureDisabled(DevFeatures.BRIDGE_HOOK);
+
+        address hook = makeAddr("bridgeHook");
+        vm.etch(hook, hex"00");
+        deployOPChainInput.bridgeHook = IBridgeHook(hook);
+
+        DeployOPChain.Output memory doo = deployOPChain.run(deployOPChainInput);
+
+        assertEq(address(doo.optimismPortalProxy.bridgeHook()), hook, "portal bridge hook mismatch");
     }
 
     function testFuzz_run_memory_succeeds(bytes32 _seed) public {
@@ -280,7 +326,7 @@ contract DeployOPChain_Test is DeployOPChain_TestBase {
 
         DeployOPChain.Output memory doo = deployOPChain.run(deployOPChainInput);
         _checkCannonKonaPermissionlessDeployment(doo);
-        _validatePermissionlessDeployment(doo);
+        _validatePermissionlessDeployment(doo, bytes32(0));
 
         uint256 bond = doo.disputeGameFactoryProxy.initBonds(GameTypes.CANNON_KONA);
         vm.deal(address(this), bond);
@@ -344,7 +390,7 @@ contract DeployOPChain_Test is DeployOPChain_TestBase {
 
         DeployOPChain.Output memory doo = deployOPChain.run(deployOPChainInput);
         _checkSuperCannonKonaPermissionlessDeployment(doo);
-        _validatePermissionlessDeployment(doo);
+        _validatePermissionlessDeployment(doo, bytes32(0));
 
         Types.OutputRootWithChainId[] memory outputRoots = new Types.OutputRootWithChainId[](1);
         outputRoots[0] =
@@ -378,12 +424,52 @@ contract DeployOPChain_Test is DeployOPChain_TestBase {
             Types.SuperRootProof({ version: bytes1(uint8(1)), timestamp: type(uint64).max, outputRoots: outputRoots });
 
         vm.prank(proposer, proposer);
-        IDisputeGame game = doo.disputeGameFactoryProxy.create(
-            GameTypes.SUPER_PERMISSIONED,
-            Claim.wrap(Hashing.hashSuperRootProof(proof)),
-            Encoding.encodeSuperRootProof(proof)
-        );
+        IDisputeGame game = doo.disputeGameFactoryProxy
+            .create(
+                GameTypes.SUPER_PERMISSIONED,
+                Claim.wrap(Hashing.hashSuperRootProof(proof)),
+                Encoding.encodeSuperRootProof(proof)
+            );
         assertTrue(asr.isGameRespected(game), "fallback game must be respected");
+    }
+
+    /// @notice ZK_DISPUTE_GAME deploys with a SUPER_PERMISSIONED fallback and no fault game.
+    function test_run_zkDisputeGame_succeeds() public {
+        skipIfDevFeatureDisabled(DevFeatures.SUPER_ROOT_GAMES_MIGRATION);
+        deployOPChainInput.disputeGameType = GameTypes.ZK_DISPUTE_GAME;
+        deployOPChainInput.disputeAbsolutePrestate = zkAbsolutePrestate;
+        deployOPChainInput.startingAnchorRoot = permissionlessAnchorRoot;
+
+        DeployOPChain.Output memory doo = deployOPChain.run(deployOPChainInput);
+        _validatePermissionlessDeployment(doo, zkAbsolutePrestate.raw());
+
+        IOPContractsManagerContainer.Implementations memory impls = IOPContractsManagerV2(opcmAddr).implementations();
+        assertEq(
+            address(doo.disputeGameFactoryProxy.gameImpls(GameTypes.ZK_DISPUTE_GAME)),
+            impls.zkDisputeGameImpl,
+            "selected impl"
+        );
+        assertEq(
+            doo.disputeGameFactoryProxy.initBonds(GameTypes.ZK_DISPUTE_GAME),
+            deployOPChain.DEFAULT_INIT_BOND(),
+            "selected init bond"
+        );
+        assertEq(address(doo.faultDisputeGame), address(0), "output faultDisputeGame");
+        _assertGameNotRegistered(doo, GameTypes.SUPER_CANNON_KONA);
+        _checkSuperPermissionedFallback(doo);
+
+        LibGameArgs.ZKGameArgs memory args =
+            LibGameArgs.decodeZK(doo.disputeGameFactoryProxy.gameArgs(GameTypes.ZK_DISPUTE_GAME));
+        assertEq(args.absolutePrestate, zkAbsolutePrestate.raw(), "selected prestate wiring");
+        assertEq(args.maxChallengeDuration, zkMaxChallengeDuration.raw(), "max challenge duration wiring");
+        assertEq(args.maxProveDuration, zkMaxProveDuration.raw(), "max prove duration wiring");
+        assertEq(args.challengerBond, zkChallengerBond, "challenger bond wiring");
+
+        assertEq(
+            doo.anchorStateRegistryProxy.respectedGameType().raw(),
+            GameTypes.ZK_DISPUTE_GAME.raw(),
+            "respected game type"
+        );
     }
 
     /// @notice CANNON_KONA is rejected when the OPCM uses super roots.
@@ -473,20 +559,20 @@ contract DeployOPChain_Test is DeployOPChain_TestBase {
         assertEq(anchor.l2SequenceNumber, deployOPChainInput.startingAnchorRoot.l2SequenceNumber, "anchor seq");
     }
 
-    function _validatePermissionlessDeployment(DeployOPChain.Output memory doo) internal view {
+    function _validatePermissionlessDeployment(DeployOPChain.Output memory doo, bytes32 _zkPrestate) internal view {
         IOPContractsManagerStandardValidator validator = IOPContractsManagerV2(opcmAddr).opcmStandardValidator();
         validator.validateWithOverrides(
             IOPContractsManagerStandardValidator.ValidationInputDev({
                 sysCfg: doo.systemConfigProxy,
                 cannonPrestate: cannonAbsolutePrestate.raw(),
                 cannonKonaPrestate: cannonKonaAbsolutePrestate.raw(),
+                zkPrestate: _zkPrestate,
                 l2ChainID: l2ChainId,
                 proposer: proposer
             }),
             false,
             IOPContractsManagerStandardValidator.ValidationOverrides({
-                l1PAOMultisig: opChainProxyAdminOwner,
-                challenger: challenger
+                l1PAOMultisig: opChainProxyAdminOwner, challenger: challenger
             })
         );
     }
@@ -504,6 +590,24 @@ contract DeployOPChain_Test is DeployOPChain_TestBase {
             "selected impl"
         );
         assertEq(address(doo.faultDisputeGame), impls.superFaultDisputeGameImpl, "output faultDisputeGame");
+
+        assertEq(
+            LibGameArgs.decode(doo.disputeGameFactoryProxy.gameArgs(GameTypes.SUPER_CANNON_KONA)).absolutePrestate,
+            deployOPChainInput.disputeAbsolutePrestate.raw(),
+            "selected prestate wiring"
+        );
+        assertEq(
+            doo.anchorStateRegistryProxy.respectedGameType().raw(),
+            GameTypes.SUPER_CANNON_KONA.raw(),
+            "respected game type"
+        );
+        _checkSuperPermissionedFallback(doo);
+    }
+
+    /// @notice Checks the SUPER_PERMISSIONED fallback and the starting anchor of a permissionless super-root
+    /// deployment.
+    function _checkSuperPermissionedFallback(DeployOPChain.Output memory doo) internal view {
+        IOPContractsManagerContainer.Implementations memory impls = IOPContractsManagerV2(opcmAddr).implementations();
         assertEq(doo.disputeGameFactoryProxy.initBonds(GameTypes.SUPER_PERMISSIONED), 0, "fallback init bond");
         assertEq(
             address(doo.disputeGameFactoryProxy.gameImpls(GameTypes.SUPER_PERMISSIONED)),
@@ -512,19 +616,12 @@ contract DeployOPChain_Test is DeployOPChain_TestBase {
         );
         assertEq(address(doo.permissionedDisputeGame), impls.superPermissionedDisputeGameImpl, "output fallback");
 
-        assertEq(
-            LibGameArgs.decode(doo.disputeGameFactoryProxy.gameArgs(GameTypes.SUPER_CANNON_KONA)).absolutePrestate,
-            deployOPChainInput.disputeAbsolutePrestate.raw(),
-            "selected prestate wiring"
-        );
         LibGameArgs.SuperPermissionedGameArgs memory fallbackArgs =
             LibGameArgs.decodeSuperPermissioned(doo.disputeGameFactoryProxy.gameArgs(GameTypes.SUPER_PERMISSIONED));
         assertEq(address(fallbackArgs.anchorStateRegistry), address(doo.anchorStateRegistryProxy), "fallback ASR");
         assertEq(fallbackArgs.proposer, proposer, "fallback proposer");
 
-        IAnchorStateRegistry asr = doo.anchorStateRegistryProxy;
-        assertEq(asr.respectedGameType().raw(), GameTypes.SUPER_CANNON_KONA.raw(), "respected game type");
-        Proposal memory anchor = asr.getStartingAnchorRoot();
+        Proposal memory anchor = doo.anchorStateRegistryProxy.getStartingAnchorRoot();
         assertEq(anchor.root.raw(), deployOPChainInput.startingAnchorRoot.root.raw(), "anchor root");
         assertEq(anchor.l2SequenceNumber, deployOPChainInput.startingAnchorRoot.l2SequenceNumber, "anchor seq");
     }
@@ -576,6 +673,17 @@ contract DeployOPChain_Test is DeployOPChain_TestBase {
             address(deployOPChainInput.superchainConfig),
             "superchainConfig mismatch"
         );
+
+        // Per-chain withdrawal delays land in proxy storage.
+        assertEq(
+            doo.optimismPortalProxy.proofMaturityDelaySeconds(), proofMaturityDelaySeconds, "proofMaturityDelaySeconds"
+        );
+        assertEq(
+            doo.anchorStateRegistryProxy.disputeGameFinalityDelaySeconds(),
+            disputeGameFinalityDelaySeconds,
+            "disputeGameFinalityDelaySeconds"
+        );
+        assertEq(doo.delayedWETHPermissionlessGameProxy.delay(), withdrawalDelaySeconds, "withdrawalDelaySeconds");
 
         bool isSuperRoot = isDevFeatureEnabled(DevFeatures.SUPER_ROOT_GAMES_MIGRATION);
         GameType permType = _permissionedGameType();
@@ -695,6 +803,42 @@ contract DeployOPChain_TestFail is DeployOPChain_TestBase {
         deployOPChainInput.opcm = eoaAddress;
         // nosemgrep: sol-safety-expectrevert-no-args
         vm.expectRevert();
+        deployOPChain.run(deployOPChainInput);
+    }
+
+    function test_run_zeroProofMaturityDelaySeconds_reverts() public {
+        deployOPChainInput.proofMaturityDelaySeconds = 0;
+        vm.expectRevert("DeployOPChainInput: proofMaturityDelaySeconds not set");
+        deployOPChain.run(deployOPChainInput);
+    }
+
+    function test_run_zeroDisputeGameFinalityDelaySeconds_reverts() public {
+        deployOPChainInput.disputeGameFinalityDelaySeconds = 0;
+        vm.expectRevert("DeployOPChainInput: disputeGameFinalityDelaySeconds not set");
+        deployOPChain.run(deployOPChainInput);
+    }
+
+    function test_run_withdrawalDelaySecondsOutOfBounds_reverts() public {
+        deployOPChainInput.withdrawalDelaySeconds = maxWithdrawalDelaySeconds + 1;
+        vm.expectRevert("DeployOPChainInput: withdrawalDelaySeconds out of bounds");
+        deployOPChain.run(deployOPChainInput);
+    }
+
+    function test_run_zeroWithdrawalDelaySeconds_reverts() public {
+        deployOPChainInput.withdrawalDelaySeconds = 0;
+        vm.expectRevert("DeployOPChainInput: withdrawalDelaySeconds not set");
+        deployOPChain.run(deployOPChainInput);
+    }
+
+    function test_run_proofMaturityDelaySecondsOutOfBounds_reverts() public {
+        deployOPChainInput.proofMaturityDelaySeconds = maxProofMaturityDelaySeconds + 1;
+        vm.expectRevert("DeployOPChainInput: proofMaturityDelaySeconds out of bounds");
+        deployOPChain.run(deployOPChainInput);
+    }
+
+    function test_run_disputeGameFinalityDelaySecondsOutOfBounds_reverts() public {
+        deployOPChainInput.disputeGameFinalityDelaySeconds = maxDisputeGameFinalityDelaySeconds + 1;
+        vm.expectRevert("DeployOPChainInput: disputeGameFinalityDelaySeconds out of bounds");
         deployOPChain.run(deployOPChainInput);
     }
 

@@ -7,11 +7,10 @@ use alloy_eips::{
 
 /// Decodes an EIP-2718 transaction and requires `bytes` to be its canonical encoding.
 ///
-/// Plain `decode_2718_exact` accepts inputs that re-encode differently, such as a typed
-/// transaction body without its type byte or a legacy transaction carrying a `0x00` tag. Where the
-/// bytes are consensus input they must be rejected rather than normalised, so anything that does
-/// not round-trip is an error. The re-encode is one linear pass per transaction, far cheaper than
-/// the signer recovery that follows it.
+/// Plain `decode_2718_exact` accepts inputs that re-encode differently, such as a legacy
+/// transaction carrying a `0x00` tag. Where the bytes are consensus input they must be rejected
+/// rather than normalised, so anything that does not round-trip is an error. The re-encode is one
+/// linear pass per transaction, far cheaper than the signer recovery that follows it.
 pub fn decode_2718_canonical<T: Decodable2718 + Encodable2718>(bytes: &[u8]) -> Eip2718Result<T> {
     let tx = T::decode_2718_exact(bytes)?;
     // Length first: it is free and skips the re-encode allocation on a mismatch.
@@ -119,7 +118,7 @@ mod tests {
                     source_hash: B256::with_last_byte(2),
                     from: Address::repeat_byte(0x42),
                     to: TxKind::Call(to),
-                    mint: 1,
+                    mint: U256::from(1),
                     value: U256::from(1u64),
                     gas_limit: 50_000,
                     is_system_transaction: false,
@@ -133,7 +132,7 @@ mod tests {
                     source_hash: B256::with_last_byte(3),
                     from: Address::repeat_byte(0x42),
                     to: TxKind::Create,
-                    mint: 0,
+                    mint: U256::ZERO,
                     value: U256::ZERO,
                     gas_limit: 50_000,
                     is_system_transaction: true,

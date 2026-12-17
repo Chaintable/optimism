@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	gethevent "github.com/ethereum/go-ethereum/event"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	altda "github.com/ethereum-optimism/optimism/op-alt-da"
@@ -26,6 +25,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/node/tracer"
 	"github.com/ethereum-optimism/optimism/op-node/p2p"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
+	"github.com/ethereum-optimism/optimism/op-node/rollup/async"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/conductor"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/driver"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/sequencing"
@@ -35,6 +35,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum-optimism/optimism/op-service/event"
 	"github.com/ethereum-optimism/optimism/op-service/httputil"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/oppprof"
 	"github.com/ethereum-optimism/optimism/op-service/retry"
 	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
@@ -56,7 +57,6 @@ type L1Client interface {
 	InfoByLabel(ctx context.Context, label eth.BlockLabel) (eth.BlockInfo, error)
 	InfoAndTxsByHash(ctx context.Context, hash common.Hash) (eth.BlockInfo, types.Transactions, error)
 	InfoAndTxsByNumber(ctx context.Context, number uint64) (eth.BlockInfo, types.Transactions, error)
-	InfoAndTxsByLabel(ctx context.Context, label eth.BlockLabel) (eth.BlockInfo, types.Transactions, error)
 	FetchReceipts(ctx context.Context, blockHash common.Hash) (eth.BlockInfo, optypes.Receipts, error)
 	GetProof(ctx context.Context, address common.Address, storage []common.Hash, blockTag string) (*eth.AccountResult, error)
 	GetStorageAt(ctx context.Context, address common.Address, storageSlot common.Hash, blockTag string) (common.Hash, error)
@@ -100,9 +100,10 @@ type OpNode struct {
 
 	superAuthority rollup.SuperAuthority // Supernode authority for payload validation (may be nil)
 
-	l1HeadsSub     ethereum.Subscription // Subscription to get L1 heads (automatically re-subscribes on error)
-	l1SafeSub      ethereum.Subscription // Subscription to get L1 safe blocks, a.k.a. justified data (polling)
-	l1FinalizedSub ethereum.Subscription // Subscription to get L1 safe blocks, a.k.a. justified data (polling)
+	l1HeadsSub              ethereum.Subscription // Subscription to get L1 heads (automatically re-subscribes on error)
+	l1SafeSub               ethereum.Subscription // Subscription to get L1 safe blocks, a.k.a. justified data (polling)
+	l1FinalizedSub          ethereum.Subscription // Subscription to get L1 safe blocks, a.k.a. justified data (polling)
+	l1ReceiptsPrefetchGroup gosync.WaitGroup
 
 	eventSys   event.System
 	eventDrain driver.Drain
@@ -339,6 +340,17 @@ func initL1Handlers(cfg *config.Config, node *OpNode) (ethereum.Subscription, et
 		if node.cfg.Tracer != nil {
 			node.cfg.Tracer.OnNewL1Head(ctx, sig)
 		}
+		if cfg.Driver.SequencerEnabled {
+			node.l1ReceiptsPrefetchGroup.Add(1)
+			go func() {
+				defer node.l1ReceiptsPrefetchGroup.Done()
+				if _, _, err := node.l1Source.FetchReceipts(ctx, sig.Hash); err != nil {
+					node.log.Warn("Failed to prefetch L1 receipts", "hash", sig.Hash, "err", err)
+				} else {
+					node.log.Debug("Successfully prefetched L1 receipts", "hash", sig.Hash)
+				}
+			}()
+		}
 		node.l2Driver.SyncDeriver.L1Tracker.OnL1Unsafe(sig)
 		node.l2Driver.StatusTracker.OnL1Unsafe(sig)
 		node.l2Driver.SyncDeriver.OnL1Unsafe(ctx)
@@ -354,7 +366,9 @@ func initL1Handlers(cfg *config.Config, node *OpNode) (ethereum.Subscription, et
 
 	// Keep subscribed to the L1 heads, which keeps the L1 maintainer pointing to the best headers to sync
 	l1HeadsSub := gethevent.ResubscribeErr(time.Second*10, func(ctx context.Context, err error) (gethevent.Subscription, error) {
-		if err != nil {
+		if errors.Is(err, eth.ErrInvalidHead) {
+			node.log.Error("L1 RPC sent an invalid head, check the L1 RPC; resubscribing", "err", err)
+		} else if err != nil {
 			node.log.Warn("resubscribing after failed L1 subscription", "err", err)
 		}
 		return eth.WatchHeadChanges(ctx, node.l1Source, onL1Head)
@@ -589,7 +603,7 @@ func initFollowSource(ctx context.Context, cfg *config.Config, node *OpNode) (*s
 func initRPCServer(cfg *config.Config, node *OpNode) (*oprpc.Server, error) {
 	server := newRPCServer(&cfg.RPC, &cfg.Rollup, cfg.DependencySet,
 		node.l2Source.L2Client, node.l2Driver, node.safeDB,
-		node.log, node.metrics, node.appVersion)
+		node.log, node.appVersion)
 	if err := registerAPIs(cfg, node, server.Handler); err != nil {
 		// panic here is to match the behavior of oprcp.Server.AddAPI,
 		// which wraps the Handler and panics if the API can't be added.
@@ -699,7 +713,7 @@ func initP2P(cfg *config.Config, node *OpNode) (*p2p.NodeP2P, error) {
 		}
 		// embed syncDeriver and tracer(optional) to the blockReceiver to handle unsafe payloads via p2p
 		rec := p2p.NewBlockReceiver(node.log, node.metrics, node.l2Driver.SyncDeriver, node.cfg.Tracer)
-		p2pNode, err := p2p.NewNodeP2P(node.resourcesCtx, &cfg.Rollup, node.log, cfg.P2P, rec, node.l2Source, node.runCfg, node.metrics, node.clock)
+		p2pNode, err := p2p.NewNodeP2P(node.resourcesCtx, &cfg.Rollup, node.log, cfg.P2P, rec, node.runCfg, node.metrics, node.clock)
 		if err != nil {
 			return nil, err
 		}
@@ -764,13 +778,25 @@ func (n *OpNode) SignAndPublishL2Payload(ctx context.Context, envelope *eth.Exec
 	// publish to p2p, if we are running p2p at all
 	if p2pNode := n.getP2PNodeIfEnabled(); p2pNode != nil {
 		if n.p2pSigner == nil {
-			return fmt.Errorf("node has no p2p signer, payload %s cannot be published", envelope.ID())
+			// Permanent: a signer does not appear without a restart, so retrying
+			// only holds the block at the head of the publish queue.
+			return fmt.Errorf("%w: node has no p2p signer, payload %s cannot be published",
+				async.ErrPermanentPublish, envelope.ID())
 		}
 		n.log.Info("Publishing signed execution payload on p2p", "id", envelope.ID())
 		return p2pNode.GossipOut().SignAndPublishL2Payload(ctx, envelope, n.p2pSigner)
 	}
 	// if p2p is not enabled then we just don't publish the payload
 	return nil
+}
+
+// GossipTimestampThreshold reports the age past which peers reject a block. Zero
+// when p2p is disabled, where publishing is a no-op anyway.
+func (n *OpNode) GossipTimestampThreshold() time.Duration {
+	if !n.p2pEnabled() {
+		return 0
+	}
+	return n.cfg.P2P.GetGossipTimestampThreshold()
 }
 
 func (n *OpNode) P2P() p2p.Node {
@@ -834,6 +860,7 @@ func (n *OpNode) Stop(ctx context.Context) error {
 	if n.l1HeadsSub != nil {
 		n.l1HeadsSub.Unsubscribe()
 	}
+	n.l1ReceiptsPrefetchGroup.Wait()
 	// stop polling for L1 safe-head changes
 	if n.l1SafeSub != nil {
 		n.l1SafeSub.Unsubscribe()

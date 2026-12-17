@@ -3,6 +3,7 @@ package presets
 import (
 	"time"
 
+	altda "github.com/ethereum-optimism/optimism/op-alt-da"
 	gameTypes "github.com/ethereum-optimism/optimism/op-challenger/game/types"
 	"github.com/ethereum-optimism/optimism/op-devstack/sysgo"
 	nodeSync "github.com/ethereum-optimism/optimism/op-node/rollup/sync"
@@ -271,6 +272,19 @@ func WithRespectedGameTypeOverride(gameType gameTypes.GameType) Option {
 	}
 }
 
+// WithZKInitialGame deploys the chain with ZK_DISPUTE_GAME as its respected game, where
+// WithGameTypeAdded installs a game with an OPCM upgrade after the deployment. op-deployer runs
+// the StandardValidator on such a deployment, so a deployer option that sets a non-standard
+// value, such as a short proof maturity delay, fails the setup.
+func WithZKInitialGame() Option {
+	return option{
+		kinds: optionKindZKInitialGame,
+		applyFn: func(cfg *sysgo.PresetConfig) {
+			cfg.ZKInitialGame = true
+		},
+	}
+}
+
 func WithTimeTravelEnabled() Option {
 	return option{
 		kinds: optionKindTimeTravel,
@@ -290,13 +304,17 @@ func WithMaxSequencingWindow(max uint64) Option {
 	}
 }
 
-// WithInteropFilter enables the in-process op-interop-filter for EL transaction
-// validation. Only supported on supernode interop presets.
-func WithInteropFilter() Option {
+// WithPermissiveInteropFilter points op-reth at a filter that accepts every interop tx, invalid
+// executing messages included, in place of the op-interop-filter that multi-chain supernode
+// interop presets otherwise run. For tests that send invalid executing messages through the
+// txpool to get them included. Tests that reorg, or force-include an invalid message, and then
+// send interop txs through the txpool may need it too: the real filter can enter failsafe on
+// either, and then rejects every interop tx.
+func WithPermissiveInteropFilter() Option {
 	return option{
 		kinds: optionKindInteropFilter,
 		applyFn: func(cfg *sysgo.PresetConfig) {
-			cfg.UseInteropFilter = true
+			cfg.PermissiveInteropFilter = true
 		},
 	}
 }
@@ -321,6 +339,37 @@ func WithMessageExpiryWindow(window uint64) Option {
 			cfg.MessageExpiryWindow = &v
 		},
 	}
+}
+
+// WithL2ToL2MessageExpiryPeriod sets the L2ToL2CrossDomainMessenger's expiry period, in seconds,
+// in every L2 genesis, so a test can watch an undelivered message expire. Production networks use
+// 8 days. It requires interop at genesis and a dependency-set message expiry window
+// (WithMessageExpiryWindow) shorter than the period, which keeps an expired message unrelayable.
+func WithL2ToL2MessageExpiryPeriod(seconds uint64) Option {
+	return option{
+		kinds: optionKindL2ToL2MessageExpiryPeriod,
+		applyFn: func(cfg *sysgo.PresetConfig) {
+			cfg.L2ToL2MessageExpiryPeriod = seconds
+		},
+	}
+}
+
+// WithAltDA runs the L2 chain on alt-DA with keccak commitments: the batcher writes inputs to a DA
+// server that keeps them in store, and the sequencer node reads them back. Only
+// NewMinimalNoFaultProofs supports it, since no other node is wired to the DA server and the
+// fault-proof stack cannot read alt-DA inputs.
+func WithAltDA(store altda.KVStore) Option {
+	return option{
+		kinds: optionKindAltDA,
+		applyFn: func(cfg *sysgo.PresetConfig) {
+			cfg.AltDAStore = store
+		},
+	}
+}
+
+// WithL1BlockTime configures the L1 block time (in seconds) via the deployer.
+func WithL1BlockTime(seconds uint64) Option {
+	return WithDeployerOptions(sysgo.WithL1BlockTime(seconds))
 }
 
 // WithL2BlockTimes configures per-chain L2 block times via the deployer.
@@ -352,7 +401,7 @@ func WithInteropLogBackfillDepth(d time.Duration) Option {
 	}
 }
 
-// WithoutHonestProposer skips starting the honest proposer (op-proposer, or kona-sp1-proposer for the ZK preset).
+// WithoutHonestProposer skips starting the honest proposer (op-proposer, or op-zk-proposer for the ZK preset).
 func WithoutHonestProposer() Option {
 	return option{
 		kinds: optionKindSkipHonestProposer,
@@ -369,6 +418,31 @@ func WithoutHonestChallenger() Option {
 		kinds: optionKindSkipHonestChallenger,
 		applyFn: func(cfg *sysgo.PresetConfig) {
 			cfg.SkipHonestChallenger = true
+		},
+	}
+}
+
+// WithFollowSourceCLKind starts the two-verifiers preset's sequencer and deriving verifier
+// L2CLB on kind, while the follow-source verifier L2CLC keeps the kind DEVSTACK_L2CL_KIND
+// selects. A test uses it to check that one CL follows the other.
+func WithFollowSourceCLKind(kind sysgo.MixedL2CLKind) Option {
+	return option{
+		kinds: optionKindFollowSourceCLKind,
+		applyFn: func(cfg *sysgo.PresetConfig) {
+			cfg.FollowSourceCLKind = kind
+		},
+	}
+}
+
+// WithConductorFastHealthChecks runs conductor health checks every second so
+// health-based failover reacts to sequencer failures within test timescales.
+// The default conductor preset effectively disables health monitoring (hourly
+// checks) to keep manual leadership operations deterministic.
+func WithConductorFastHealthChecks() Option {
+	return option{
+		kinds: optionKindConductorFastHealthChecks,
+		applyFn: func(cfg *sysgo.PresetConfig) {
+			cfg.ConductorFastHealthChecks = true
 		},
 	}
 }

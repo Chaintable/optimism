@@ -4,12 +4,13 @@ import (
 	"fmt"
 
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/artifacts"
+	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/broadcaster"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/flags"
-	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/standard"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/state"
 
 	op_service "github.com/ethereum-optimism/optimism/op-service"
-	oplog "github.com/ethereum-optimism/optimism/op-service/log"
+	"github.com/ethereum-optimism/optimism/op-service/log"
+	"github.com/ethereum-optimism/optimism/op-service/log/logcli"
 	"github.com/urfave/cli/v2"
 )
 
@@ -33,6 +34,9 @@ const (
 	VerifierUrlFlagName       = flags.VerifierUrlFlagName
 	UseForgeFlagName          = flags.UseForgeFlagName
 	GenesisTimeOffsetFlagName = flags.GenesisTimeOffsetFlagName
+
+	ReceiptQueryIntervalFlagName  = flags.ReceiptQueryIntervalFlagName
+	DeployMockSP1VerifierFlagName = flags.DeployMockSP1VerifierFlagName
 )
 
 var (
@@ -89,7 +93,7 @@ var (
 	}
 	DeploymentTargetFlag = &cli.StringFlag{
 		Name:    "deployment-target",
-		Usage:   fmt.Sprintf("Where to deploy L1 contracts. Options: %s, %s, %s, %s", DeploymentTargetLive, DeploymentTargetGenesis, DeploymentTargetCalldata, DeploymentTargetNoop),
+		Usage:   fmt.Sprintf("Where to deploy L1 contracts. Options: %s, %s", DeploymentTargetLive, DeploymentTargetGenesis),
 		EnvVars: PrefixEnvVar("DEPLOYMENT_TARGET"),
 		Value:   string(DeploymentTargetLive),
 	}
@@ -138,24 +142,37 @@ var (
 		EnvVars: PrefixEnvVar("NO_VERIFY"),
 		Value:   false,
 	}
+	// UseForgeFlag is kept, hidden, through the v0.9 line so that callers who pass it keep working.
 	UseForgeFlag = &cli.BoolFlag{
 		Name:    UseForgeFlagName,
-		Usage:   "use Forge instead of script.Host for deployment scripts",
+		Usage:   "deprecated: forge always runs the deployment scripts, so true has no effect and false is refused",
 		EnvVars: PrefixEnvVar("USE_FORGE"),
+		Hidden:  true,
+	}
+	ReceiptQueryIntervalFlag = &cli.DurationFlag{
+		Name:    ReceiptQueryIntervalFlagName,
+		Usage:   "for tests: how often to poll for each broadcast's receipt, from 50ms to 1s; 0 uses the default of 1s",
+		EnvVars: PrefixEnvVar("RECEIPT_QUERY_INTERVAL"),
+		Value:   broadcaster.DefaultReceiptQueryInterval,
+		Hidden:  true,
+	}
+	DeployMockSP1VerifierFlag = &cli.BoolFlag{
+		Name: DeployMockSP1VerifierFlagName,
+		Usage: "deploy a mock SP1 verifier for the ZK dispute game, on an L1 without a release verifier, " +
+			"in a genesis or live. Development only: the mock accepts every proof.",
+		EnvVars: PrefixEnvVar("DEPLOY_MOCK_SP1_VERIFIER"),
 		Value:   false,
 	}
 	GenesisTimeOffsetFlag = &cli.Uint64Flag{
 		Name: GenesisTimeOffsetFlagName,
 		Usage: "Offset in seconds added to the L1 anchor block's timestamp to produce the committed L2 genesis " +
-			"timestamp. Must cover the runtime of the off-chain pipeline between anchor selection and OPCM.deploy " +
-			"landing on L1, including the prestate build. " +
-			fmt.Sprintf("Must be at least %d seconds.", standard.MinGenesisTimeOffsetSeconds),
+			"timestamp. A zero offset starts genesis at the anchor timestamp; nodes produce catch-up blocks for " +
+			"elapsed block times. Use a larger offset to schedule genesis after deployment.",
 		EnvVars: PrefixEnvVar("GENESIS_TIME_OFFSET"),
-		Value:   standard.DefaultGenesisTimeOffsetSeconds,
 	}
 )
 
-var GlobalFlags = append([]cli.Flag{CacheDirFlag}, oplog.CLIFlags(EnvVarPrefix)...)
+var GlobalFlags = append([]cli.Flag{CacheDirFlag}, logcli.CLIFlags(EnvVarPrefix)...)
 
 var InitFlags = []cli.Flag{
 	L1ChainIDFlag,
@@ -175,6 +192,7 @@ var ContinueFlags = []cli.Flag{
 	WorkdirFlag,
 	PrivateKeyFlag,
 	L1RPCURLFlag,
+	ReceiptQueryIntervalFlag,
 }
 
 var ApplyFlags = []cli.Flag{
@@ -187,6 +205,8 @@ var ApplyFlags = []cli.Flag{
 	VerifierFlag,
 	VerifierUrlFlag,
 	UseForgeFlag,
+	ReceiptQueryIntervalFlag,
+	DeployMockSP1VerifierFlag,
 }
 
 var PrestateFlags = []cli.Flag{
@@ -206,4 +226,18 @@ var VerifyFlags = []cli.Flag{
 
 func PrefixEnvVar(name string) []string {
 	return op_service.PrefixEnvVar(EnvVarPrefix, name)
+}
+
+// CheckUseForgeFlag warns that --use-forge has no effect. It refuses --use-forge=false, which asked
+// for the removed Go script host, rather than run forge against the caller's explicit choice.
+func CheckUseForgeFlag(cliCtx *cli.Context, l log.Logger) error {
+	if !cliCtx.IsSet(UseForgeFlagName) {
+		return nil
+	}
+	if !cliCtx.Bool(UseForgeFlagName) {
+		return fmt.Errorf("--%[1]s=false (or %[2]s=false) is no longer supported: the Go script host was removed and forge always runs the deployment scripts; drop --%[1]s or unset %[2]s",
+			UseForgeFlagName, UseForgeFlag.EnvVars[0])
+	}
+	l.Warn(fmt.Sprintf("--%s is deprecated and has no effect: forge always runs the deployment scripts. A later release removes the flag", UseForgeFlagName))
+	return nil
 }

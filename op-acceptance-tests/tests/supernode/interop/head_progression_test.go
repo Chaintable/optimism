@@ -43,7 +43,7 @@ func TestSupernodeInterop_SafeHeadProgression(gt *testing.T) {
 
 	// Pause interop and verify it has stopped
 	// Uses max local safe timestamp from both chains, pauses at +10, awaits validation at +9
-	pausedTimestamp := sys.Supernode.EnsureInteropPaused(sys.L2ACL, sys.L2BCL, 10)
+	pausedTimestamp := sys.Supernode.EnsureInteropPaused(10, sys.L2ACL, sys.L2BCL)
 	t.Logger().Info("interop paused", "paused", pausedTimestamp)
 
 	// Compute the initial target block number for each chain based on the paused timestamp
@@ -117,10 +117,15 @@ func TestSupernodeInterop_SafeHeadProgression(gt *testing.T) {
 		"finalizedA", preFinalizedStatusA.FinalizedL2.Number,
 		"finalizedB", preFinalizedStatusB.FinalizedL2.Number)
 
-	// Wait for L1 head to finalise, which should imply L2 finalized head progression
-	// Use time travel to reduce walltime of test
-	sys.AdvanceTime(90 * time.Second)
-	sys.L1Network.WaitForFinalization()
+	// Wait for L1 head to finalise, which should imply L2 finalized head progression.
+	// Capture the head, then jump L1 25 blocks so FakePoS builds the 20 blocks
+	// that finalize it in seconds. Keep the jump under FakePoS's 5 minute skip,
+	// which builds only one block.
+	l1Head := sys.L1EL.BlockRefByLabel(eth.Unsafe)
+	sys.AdvanceTime(25 * sys.L1CL.BlockTime())
+	sys.L1EL.WaitForLabelRef(eth.Finalized, func(info eth.BlockInfo) (bool, error) {
+		return info.NumberU64() >= l1Head.Number, nil
+	})
 
 	// Wait for finalized heads (CL and EL) to catch up to or past the snapshotted
 	// safe heads. Finalized advancement depends on L1 finality, so use more attempts.

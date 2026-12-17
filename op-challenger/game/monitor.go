@@ -12,12 +12,11 @@ import (
 	"github.com/ethereum-optimism/optimism/op-challenger/game/types"
 	"github.com/ethereum-optimism/optimism/op-service/clock"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
-	ethTypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/event"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 // gameSource loads information about the games available to play
@@ -53,22 +52,10 @@ type gameMonitor struct {
 	gameTypes           []types.GameType
 	allowedGames        []common.Address
 	l1HeadsSub          ethereum.Subscription
-	l1Source            *headSource
+	l1Source            eth.NewHeadSource
 	runState            sync.Mutex
 	minUpdatePeriod     time.Duration
 	lastUpdateBlockTime time.Time
-}
-
-type MinimalSubscriber interface {
-	Subscribe(ctx context.Context, namespace string, channel interface{}, args ...interface{}) (ethereum.Subscription, error)
-}
-
-type headSource struct {
-	inner MinimalSubscriber
-}
-
-func (s *headSource) SubscribeNewHead(ctx context.Context, ch chan<- *ethTypes.Header) (ethereum.Subscription, error) {
-	return s.inner.Subscribe(ctx, "eth", ch, "newHeads")
 }
 
 func newGameMonitor(
@@ -81,7 +68,7 @@ func newGameMonitor(
 	claimer claimer,
 	gameTypes []types.GameType,
 	allowedGames []common.Address,
-	l1Source MinimalSubscriber,
+	l1Source eth.NewHeadSource,
 	minUpdatePeriodSeconds time.Duration,
 ) *gameMonitor {
 	return &gameMonitor{
@@ -94,7 +81,7 @@ func newGameMonitor(
 		claimer:         claimer,
 		gameTypes:       gameTypes,
 		allowedGames:    allowedGames,
-		l1Source:        &headSource{inner: l1Source},
+		l1Source:        l1Source,
 		minUpdatePeriod: minUpdatePeriodSeconds,
 	}
 }
@@ -175,7 +162,9 @@ func (m *gameMonitor) resubscribeFunction() event.ResubscribeErrFunc {
 	// The ctx is cancelled as soon as the subscription is returned,
 	// but is only used to create the subscription, and does not affect the returned subscription.
 	return func(ctx context.Context, err error) (event.Subscription, error) {
-		if err != nil {
+		if errors.Is(err, eth.ErrInvalidHead) {
+			m.logger.Error("L1 RPC sent an invalid head, check the L1 RPC; resubscribing", "err", err)
+		} else if err != nil {
 			m.logger.Warn("resubscribing after failed L1 subscription", "err", err)
 		}
 		return eth.WatchHeadChanges(ctx, m.l1Source, m.onNewL1Head)

@@ -3,6 +3,7 @@ pragma solidity ^0.8.0;
 
 import { Claim, Duration, GameType, Proposal } from "src/dispute/lib/Types.sol";
 import { ISuperchainConfig } from "interfaces/L1/ISuperchainConfig.sol";
+import { IBridgeHook } from "interfaces/L1/IBridgeHook.sol";
 
 library Types {
     /// @notice Represents a set of L1 contracts. Used to represent a set of proxies.
@@ -47,6 +48,11 @@ library Types {
         Duration disputeClockExtension;
         Duration disputeMaxClockDuration;
         bool allowCustomDisputeParameters;
+        // ZK_DISPUTE_GAME inputs, read only when it is the dispute game type. Its absolute
+        // prestate is disputeAbsolutePrestate.
+        Duration zkMaxChallengeDuration;
+        Duration zkMaxProveDuration;
+        uint256 zkChallengerBond;
         // Fee params
         uint32 operatorFeeScalar;
         uint64 operatorFeeConstant;
@@ -54,5 +60,11 @@ library Types {
         ISuperchainConfig superchainConfig;
         // Whether to use the custom gas token.
         bool useCustomGasToken;
+        // Per-chain withdrawal timing.
+        uint256 proofMaturityDelaySeconds;
+        uint256 disputeGameFinalityDelaySeconds;
+        uint256 withdrawalDelaySeconds;
+        // Bridge hook to configure on the portal, or the zero address for no hook.
+        IBridgeHook bridgeHook;
     }
 }

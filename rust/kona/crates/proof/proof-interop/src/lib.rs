@@ -19,10 +19,15 @@ mod hint;
 pub use hint::HintType;
 
 mod provider;
-pub use provider::{ChainScopedHinter, OracleInteropProvider};
+pub use provider::{
+    ChainScopedHinter, LogCommitmentSource, OracleInteropProvider, receipts_from_trie,
+};
 
 pub mod boot;
 pub use boot::BootInfo;
 
 mod consolidation;
 pub use consolidation::{ConsolidationError, SuperchainConsolidator};
+
+#[cfg(test)]
+mod test_util;

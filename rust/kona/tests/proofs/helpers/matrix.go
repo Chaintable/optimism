@@ -6,6 +6,7 @@ import (
 
 	"github.com/ethereum-optimism/optimism/op-core/forks"
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils"
+	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum/go-ethereum/common"
 )
 
@@ -17,6 +18,11 @@ type TestCfg[cfg any] struct {
 	InputParams []FixtureInputParam
 	Custom      cfg
 	Allocs      *e2eutils.AllocParams
+
+	// DependencySetPeers lists other chains that NewL2FaultProofEnv adds to this chain's
+	// dependency set. The chains do not need to exist. A dependency set with more than one chain
+	// makes the Lagoon activation block activate the interop contracts.
+	DependencySetPeers []eth.ChainID
 }
 
 type TestCase[cfg any] struct {
@@ -116,6 +122,7 @@ type ForkMatrix = []*Hardfork
 
 // Hardfork definitions
 var (
+	Bedrock  = &Hardfork{Name: string(forks.Bedrock), Precedence: 0}
 	Regolith = &Hardfork{Name: string(forks.Regolith), Precedence: 1}
 	Canyon   = &Hardfork{Name: string(forks.Canyon), Precedence: 2}
 	Delta    = &Hardfork{Name: string(forks.Delta), Precedence: 3}
@@ -126,12 +133,16 @@ var (
 	Isthmus  = &Hardfork{Name: string(forks.Isthmus), Precedence: 8}
 	Jovian   = &Hardfork{Name: string(forks.Jovian), Precedence: 9}
 	Karst    = &Hardfork{Name: string(forks.Karst), Precedence: 10}
+	Lagoon   = &Hardfork{Name: string(forks.Lagoon), Precedence: 11}
 )
 
 var (
-	Hardforks      = ForkMatrix{Regolith, Canyon, Delta, Ecotone, Fjord, Granite, Holocene, Isthmus, Jovian, Karst}
+	Hardforks      = ForkMatrix{Bedrock, Regolith, Canyon, Delta, Ecotone, Fjord, Granite, Holocene, Isthmus, Jovian, Karst, Lagoon}
 	LatestFork     = Hardforks[len(Hardforks)-1]
 	LatestForkOnly = ForkMatrix{LatestFork}
+	// LatestTwoForks is the fork before LatestFork and LatestFork. Derivation tests run on both, so
+	// they keep covering chains that have not activated the latest fork.
+	LatestTwoForks = ForkMatrix{Hardforks[len(Hardforks)-2], LatestFork}
 )
 
 func NewForkMatrix(forks ...*Hardfork) ForkMatrix {
@@ -141,7 +152,7 @@ func NewForkMatrix(forks ...*Hardfork) ForkMatrix {
 func FaultProofForks() ForkMatrix {
 	var forks ForkMatrix
 	for _, hf := range Hardforks {
-		if hf == Regolith || hf == Canyon || hf == Delta {
+		if hf == Bedrock || hf == Regolith || hf == Canyon || hf == Delta {
 			continue
 		}
 		forks = append(forks, hf)

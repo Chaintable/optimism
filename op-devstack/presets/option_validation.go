@@ -37,6 +37,11 @@ const (
 	optionKindSupernodeVNSequencerForBootstrap
 	optionKindZKDisputeGame
 	optionKindZKProposer
+	optionKindZKInitialGame
+	optionKindConductorFastHealthChecks
+	optionKindL2ToL2MessageExpiryPeriod
+	optionKindAltDA
+	optionKindFollowSourceCLKind
 )
 
 const allOptionKinds = optionKindDeployer |
@@ -64,7 +69,12 @@ const allOptionKinds = optionKindDeployer |
 	optionKindInteropAtGenesis |
 	optionKindSupernodeVNSequencerForBootstrap |
 	optionKindZKDisputeGame |
-	optionKindZKProposer
+	optionKindZKProposer |
+	optionKindZKInitialGame |
+	optionKindConductorFastHealthChecks |
+	optionKindL2ToL2MessageExpiryPeriod |
+	optionKindAltDA |
+	optionKindFollowSourceCLKind
 
 var optionKindLabels = []struct {
 	kind  optionKinds
@@ -96,6 +106,11 @@ var optionKindLabels = []struct {
 	{kind: optionKindSupernodeVNSequencerForBootstrap, label: "supernode VN sequencer for bootstrap"},
 	{kind: optionKindZKDisputeGame, label: "ZK dispute game"},
 	{kind: optionKindZKProposer, label: "ZK proposer options"},
+	{kind: optionKindZKInitialGame, label: "ZK initial game"},
+	{kind: optionKindConductorFastHealthChecks, label: "conductor fast health checks"},
+	{kind: optionKindL2ToL2MessageExpiryPeriod, label: "L2ToL2 message expiry period"},
+	{kind: optionKindAltDA, label: "alt-DA"},
+	{kind: optionKindFollowSourceCLKind, label: "follow-source CL kind"},
 }
 
 func (k optionKinds) String() string {
@@ -139,6 +154,9 @@ func validatePresetConfig(cfg sysgo.PresetConfig) error {
 	if len(cfg.ZKProposerOptions) > 0 && cfg.ZKDisputeGame == nil {
 		return fmt.Errorf("ZK proposer options require WithZK")
 	}
+	if cfg.ZKInitialGame && (len(cfg.AddedGameTypes) > 0 || len(cfg.RespectedGameTypes) > 0) {
+		return fmt.Errorf("WithZKInitialGame cannot be combined with WithGameTypeAdded or WithRespectedGameTypeOverride")
+	}
 	return nil
 }
 
@@ -150,12 +168,28 @@ const minimalPresetSupportedOptionKinds = optionKindDeployer |
 	optionKindL1EL |
 	optionKindAddedGameType |
 	optionKindRespectedGameType |
+	optionKindZKInitialGame |
 	optionKindTimeTravel |
 	optionKindAfterBuild |
 	optionKindProofValidation |
 	optionKindSkipHonestProposer
 
-const minimalWithConductorsPresetSupportedOptionKinds = minimalPresetSupportedOptionKinds
+// The two-verifiers preset starts no proposer or challenger, so it takes no fault-proof options.
+const singleChainTwoVerifiersPresetSupportedOptionKinds = optionKindDeployer |
+	optionKindBatcher |
+	optionKindOpReth |
+	optionKindGlobalL2CL |
+	optionKindL1EL |
+	optionKindTimeTravel |
+	optionKindAfterBuild |
+	optionKindFollowSourceCLKind
+
+// minimalNoFaultProofsPresetSupportedOptionKinds adds alt-DA, which only this preset supports (see WithAltDA).
+const minimalNoFaultProofsPresetSupportedOptionKinds = minimalPresetSupportedOptionKinds |
+	optionKindAltDA
+
+const minimalWithConductorsPresetSupportedOptionKinds = minimalPresetSupportedOptionKinds |
+	optionKindConductorFastHealthChecks
 
 // Builds on the minimal set, op-reth options included: the added node is a sync-tester EL, not a
 // sequencing candidate, so the sequencer-builds / stock-verifies split holds.
@@ -188,10 +222,12 @@ const supernodeProofsPresetSupportedOptionKinds = optionKindDeployer |
 const singleChainInteropNoSupernodePresetSupportedOptionKinds = optionKindOpReth
 
 const twoL2SupernodeProofsPresetSupportedOptionKinds = supernodeProofsPresetSupportedOptionKinds |
+	optionKindInteropFilter |
 	optionKindPreGenesisSuperGame |
 	optionKindZKDisputeGame |
 	optionKindZKProposer |
-	optionKindSkipHonestChallenger
+	optionKindSkipHonestChallenger |
+	optionKindL2ToL2MessageExpiryPeriod
 
 const twoL2SupernodePresetSupportedOptionKinds = optionKindDeployer |
 	optionKindL1EL

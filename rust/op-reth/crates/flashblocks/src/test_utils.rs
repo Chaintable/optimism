@@ -189,6 +189,7 @@ impl TestFlashBlockFactory {
             withdrawals: vec![],
             withdrawals_root: B256::ZERO,
             blob_gas_used: None,
+            post_exec_tx: None,
         }
     }
 }
@@ -213,6 +214,7 @@ pub(crate) struct TestFlashBlockBuilder {
     withdrawals: Vec<alloy_eips::eip4895::Withdrawal>,
     withdrawals_root: B256,
     blob_gas_used: Option<u64>,
+    post_exec_tx: Option<Bytes>,
 }
 
 impl TestFlashBlockBuilder {
@@ -246,29 +248,19 @@ impl TestFlashBlockBuilder {
         self
     }
 
-    /// Sets the base payload. Automatically created for index 0 if not set.
-    #[allow(dead_code)]
-    pub(crate) fn base(mut self, base: OpFlashblockPayloadBase) -> Self {
-        self.base = Some(base);
-        self
-    }
-
     /// Sets the block hash in the diff.
-    #[allow(dead_code)]
     pub(crate) fn block_hash(mut self, block_hash: B256) -> Self {
         self.block_hash = block_hash;
         self
     }
 
     /// Sets the state root in the diff.
-    #[allow(dead_code)]
     pub(crate) fn state_root(mut self, state_root: B256) -> Self {
         self.state_root = state_root;
         self
     }
 
     /// Sets the receipts root in the diff.
-    #[allow(dead_code)]
     pub(crate) fn receipts_root(mut self, receipts_root: B256) -> Self {
         self.receipts_root = receipts_root;
         self
@@ -280,8 +272,13 @@ impl TestFlashBlockBuilder {
         self
     }
 
+    /// Sets the EIP-2718 encoded post-exec transaction in the diff.
+    pub(crate) fn post_exec_tx(mut self, post_exec_tx: Bytes) -> Self {
+        self.post_exec_tx = Some(post_exec_tx);
+        self
+    }
+
     /// Sets the gas used in the diff.
-    #[allow(dead_code)]
     pub(crate) fn gas_used(mut self, gas_used: u64) -> Self {
         self.gas_used = gas_used;
         self
@@ -320,7 +317,7 @@ impl TestFlashBlockBuilder {
                 withdrawals: self.withdrawals,
                 withdrawals_root: self.withdrawals_root,
                 blob_gas_used: self.blob_gas_used,
-                post_exec_tx: None,
+                post_exec_tx: self.post_exec_tx,
             },
             metadata: OpFlashblockPayloadMetadata {
                 block_number: self.block_number,

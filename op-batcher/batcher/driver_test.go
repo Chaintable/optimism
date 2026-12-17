@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"math/rand"
 	"net"
 	"net/http"
@@ -19,13 +20,15 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
 	"github.com/ethereum-optimism/optimism/op-service/dial"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
-	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
+	"github.com/ethereum-optimism/optimism/op-service/log"
+	metricstest "github.com/ethereum-optimism/optimism/op-service/metrics/test"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
 	"github.com/ethereum-optimism/optimism/op-service/testutils"
 	"github.com/ethereum-optimism/optimism/op-service/txmgr"
+	txmgrmocks "github.com/ethereum-optimism/optimism/op-service/txmgr/mocks"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -69,10 +72,14 @@ func setup(t *testing.T, closeAppFn context.CancelCauseFunc) (*BatchSubmitter, *
 		}
 	}
 
+	txm := new(txmgrmocks.TxManager)
+	txm.On("From").Return(common.Address{0x01})
+
 	return NewBatchSubmitter(DriverSetup{
 		closeApp:     closeAppFn,
 		Log:          testlog.Logger(t, log.LevelDebug),
 		Metr:         metrics.NoopMetrics,
+		Txmgr:        txm,
 		RollupConfig: cfg,
 		Config: BatcherConfig{
 			ThrottleParams: config.ThrottleParams{
@@ -343,8 +350,8 @@ func TestBatchSubmitter_ThrottlingEndpoints(t *testing.T) {
 			}
 
 			// Add a block to the channel manager so unsafeDABytes() returns > 0
-			testBlock := newMiniL2Block(5) // Create a block with 5 transactions
-			err := bs.channelMgr.AddL2Block(mustPayloadFromGeth(testBlock))
+			testBlock := newMiniL2Payload(5, 0, common.Hash{}, 100, 0) // Create a block with 5 transactions
+			err := bs.channelMgr.AddL2Block(testBlock)
 			require.NoError(t, err, "Should be able to add block to channel manager")
 
 			// Simulate block loading by calling sendToThrottlingLoop periodically
@@ -377,7 +384,7 @@ func TestBatchSubmitter_ThrottlingEndpoints(t *testing.T) {
 
 			// Verify metrics: unsafe_da_bytes metric should be recorded in all cases
 			time.Sleep(200 * time.Millisecond) // Wait for metric updates
-			c := opmetrics.NewMetricChecker(t, metr.Registry())
+			c := metricstest.NewMetricChecker(t, metr.Registry())
 			prefix := "op_batcher_test_"
 			unsafeDABytesFamily := c.FindByName(prefix + "unsafe_da_bytes")
 			require.NotNil(t, unsafeDABytesFamily, "unsafe_da_bytes metric should exist")
@@ -530,4 +537,63 @@ func TestBatchSubmitter_LoadBlocksIntoState_DepositPayload(t *testing.T) {
 		require.ErrorContains(t, err, "failed to decode L1 info deposit")
 		ep.ethClient.AssertExpectations(t)
 	})
+}
+
+// sendTransaction invariant shuts the batcher down through closeApp and returns
+// an error.
+func TestBatchSubmitter_SendTransactionInvariants(t *testing.T) {
+	twoFrames := []frameData{{data: []byte{1}}, {data: []byte{2}}}
+	tests := []struct {
+		name      string
+		useAltDA  bool
+		txdata    txData
+		expectErr string
+	}{
+		{
+			name:      "CalldataMultipleFrames",
+			txdata:    txData{frames: twoFrames},
+			expectErr: "unexpected number of frames in calldata tx: 2",
+		},
+		{
+			name:      "AltDAMultipleFrames",
+			useAltDA:  true,
+			txdata:    txData{frames: twoFrames},
+			expectErr: "unexpected number of frames in calldata tx: 2",
+		},
+		{
+			name:      "AltDABlob",
+			useAltDA:  true,
+			txdata:    txData{frames: twoFrames[:1], asBlob: true},
+			expectErr: "unexpected blob txdata with AltDA enabled",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var causes []error
+			bs, _ := setup(t, func(cause error) { causes = append(causes, cause) })
+			bs.Config.UseAltDA = tt.useAltDA
+
+			err := bs.sendTransaction(tt.txdata, nil, nil, nil)
+			require.ErrorContains(t, err, tt.expectErr)
+			require.Len(t, causes, 1)
+			require.ErrorIs(t, causes[0], err)
+		})
+	}
+}
+
+type fixedL1Client struct{ head *types.Header }
+
+func (c fixedL1Client) HeaderByNumber(context.Context, *big.Int) (*types.Header, error) {
+	return c.head, nil
+}
+
+func (c fixedL1Client) NonceAt(context.Context, common.Address, *big.Int) (uint64, error) {
+	return 0, nil
+}
+
+func TestBatchSubmitter_l1TipRejectsInvalidHeader(t *testing.T) {
+	bs, _ := setup(t, nil)
+	bs.L1Client = fixedL1Client{&types.Header{Number: new(big.Int).Lsh(big.NewInt(1), 64)}}
+	_, err := bs.l1Tip(context.Background())
+	require.Error(t, err)
 }

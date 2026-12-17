@@ -2,11 +2,11 @@ package sysgo
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/devkeys"
-	"github.com/ethereum-optimism/optimism/op-chain-ops/interopgen/config"
 	challengerconfig "github.com/ethereum-optimism/optimism/op-challenger/config"
 	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/trace/vm"
 	coredepset "github.com/ethereum-optimism/optimism/op-core/interop/depset"
@@ -58,10 +58,22 @@ type SyncTesterRuntime struct {
 	CL L2CLNode
 }
 
+// SingleChainInteropSupport is set on a single-chain runtime whose chain runs interop at genesis
+// (PresetConfig.InteropAtGenesis, or a no-supernode interop runtime).
 type SingleChainInteropSupport struct {
-	Migration     *interopMigrationState
-	FullConfigSet config.FullConfigSetMerged
-	DependencySet coredepset.DependencySet
+	Migration *interopMigrationState
+	// DependencySet is the chain's interop dependency set, which every CL of the chain needs.
+	DependencySet *coredepset.StaticConfigDependencySet
+}
+
+// dependencySet returns the dependency set a CL of the chain starts with: nil when s is nil, as
+// on a chain without interop. op-deployer generates a dependency set either way, but a chain
+// without interop starts its CLs without one.
+func (s *SingleChainInteropSupport) dependencySet() coredepset.DependencySet {
+	if s == nil {
+		return nil
+	}
+	return s.DependencySet
 }
 
 type SingleChainRuntime struct {
@@ -141,7 +153,6 @@ type MultiChainNodeRuntime struct {
 type MultiChainRuntime struct {
 	Keys          devkeys.Keys
 	Migration     *interopMigrationState
-	FullConfigSet config.FullConfigSetMerged
 	DependencySet coredepset.DependencySet
 
 	L1Network *L1Network
@@ -155,25 +166,31 @@ type MultiChainRuntime struct {
 	TimeTravel         *clock.AdvancingClock
 	TestSequencer      *TestSequencerRuntime
 	L2ChallengerConfig *challengerconfig.Config
-	startZKProposerFn  func() string
-	zkMetricsAddr      string
+	startZKProposerFn  func() *ZKProposerRuntime
+	zkProposer         *ZKProposerRuntime
 	DelaySeconds       uint64
 	InteropFilter      *InteropFilter // nil if not using interop filter
 	SyncTester         *SyncTesterRuntime
 }
 
-// StartZKProposer starts the configured kona-sp1-proposer. It is intended for
+// StartZKProposer starts the configured op-zk-proposer. It is intended for
 // tests that seed dispute games with WithoutHonestProposer before allowing the
 // proposer to observe them.
-func (r *MultiChainRuntime) StartZKProposer(t devtest.T) {
-	start := r.startZKProposerFn
-	t.Require().NotNil(start, "ZK proposer is not configured or already started")
-	r.startZKProposerFn = nil
-	r.zkMetricsAddr = start()
+func (r *MultiChainRuntime) StartZKProposer(t devtest.T) *ZKProposerRuntime {
+	proposer, err := r.startZKProposerRuntime()
+	t.Require().NoError(err)
+	return proposer
 }
 
-// ZKProposerMetricsAddr returns the running proposer's metrics address. It is
-// empty unless metrics are enabled and the proposer has started.
-func (r *MultiChainRuntime) ZKProposerMetricsAddr() string {
-	return r.zkMetricsAddr
+func (r *MultiChainRuntime) startZKProposerRuntime() (*ZKProposerRuntime, error) {
+	if r.startZKProposerFn == nil {
+		if r.zkProposer != nil {
+			return nil, errors.New("ZK proposer is already started")
+		}
+		return nil, errors.New("ZK proposer is not configured")
+	}
+	start := r.startZKProposerFn
+	r.startZKProposerFn = nil
+	r.zkProposer = start()
+	return r.zkProposer, nil
 }

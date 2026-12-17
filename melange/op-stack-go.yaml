@@ -38,7 +38,7 @@ environment:
   environment:
     CGO_ENABLED: "0"
 
-# op-core/superchain embed prep runs once before any subpackage go/build.
+# op-core/superchain/bundle embed prep runs once before any subpackage go/build.
 pipeline:
   - uses: op-stack-go/sync-superchain
 
@@ -163,20 +163,6 @@ subpackages:
           modroot: .
           packages: ./op-interop-filter/cmd
           output: op-interop-filter
-          go-package: go-1.26
-          # /usr/local/bin, where upstream's images install binaries.
-          prefix: usr/local
-          ldflags: -s -w -X main.GitCommit=${GIT_COMMIT:-unknown} -X main.GitDate=${GIT_DATE:-0} -X main.Version=${GIT_VERSION:-v0.0.0}
-      - uses: strip
-
-  - name: op-interop-mon
-    description: op-interop-mon — OP Stack interop monitor
-    pipeline:
-      - uses: go/build
-        with:
-          modroot: .
-          packages: ./op-interop-mon/cmd
-          output: op-interop-mon
           go-package: go-1.26
           # /usr/local/bin, where upstream's images install binaries.
           prefix: usr/local

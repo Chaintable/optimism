@@ -28,7 +28,7 @@ abstract contract PastNUTBundles_TestInit is Test {
     address internal constant KARST_L2CM = 0x5398A70Eb0929dd7bfc73c59E7137d8C7CDF6669;
 
     /// @notice L2ContractsManager address encoded by the committed Lagoon NUT bundle.
-    address internal constant LAGOON_L2CM = 0x82c0BB44c86bBB1620583890B2af560382AA83c8;
+    address internal constant LAGOON_L2CM = 0x4124f180FDeEc3A92B50aB1279f3d12c7C4D7Ce9;
 }
 
 /// @title PastNUTBundles_OrderTarget
@@ -264,6 +264,10 @@ contract PastNUTBundles_executeWithWrappers_Test is PastNUTBundles_TestInit {
 /// @title PastNUTBundles_applyPastBundles_Test
 /// @notice Exercises the apply loop with explicit current transactions.
 contract PastNUTBundles_applyPastBundles_Test is PastNUTBundles_TestInit {
+    function setUp() public pure {
+        warmJsonCheatcodes();
+    }
+
     /// @notice When the current L2CM matches a prior bundle's L2CM, the apply loop
     ///         must not invoke the executor for that bundle.
     function test_applyPastBundles_skipsWhenL2CMMatches_succeeds() public {

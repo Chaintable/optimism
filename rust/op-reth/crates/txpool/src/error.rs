@@ -14,6 +14,10 @@ pub enum InvalidCrossTx {
     /// Rejected because failsafe mode is active — all interop txs are blocked.
     #[error("interop failsafe is active")]
     FailsafeEnabled,
+    /// Declares more accesses than
+    /// [`MAX_ACCESS_ENTRIES`](crate::interop_filter::MAX_ACCESS_ENTRIES).
+    #[error("more than {} interop access entries", crate::interop_filter::MAX_ACCESS_ENTRIES)]
+    TooManyAccessEntries,
 }
 
 impl InvalidCrossTx {
@@ -25,7 +29,7 @@ impl InvalidCrossTx {
     /// interop filter cannot drain the pool. Failsafe is handled by the whole-pool eviction.
     pub const fn is_definitive_invalid(&self) -> bool {
         match self {
-            Self::CrossChainTxPreInterop => true,
+            Self::CrossChainTxPreInterop | Self::TooManyAccessEntries => true,
             Self::ValidationError(err) => err.is_definitive_invalid(),
             Self::FailsafeEnabled => false,
         }
@@ -35,9 +39,39 @@ impl InvalidCrossTx {
 impl PoolTransactionError for InvalidCrossTx {
     fn is_bad_transaction(&self) -> bool {
         match self {
-            Self::CrossChainTxPreInterop => true,
-            Self::ValidationError(_) | Self::FailsafeEnabled => false,
+            // Not the relaying peer's fault: op-geth and older op-reth peers relay interop txs
+            // before interop, and the rest are verdicts or limits that peers may not share.
+            Self::CrossChainTxPreInterop |
+            Self::ValidationError(_) |
+            Self::FailsafeEnabled |
+            Self::TooManyAccessEntries => false,
         }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// The transaction's Jovian DA footprint (`estimated_da_size × daFootprintGasScalar`) exceeds the
+/// gas limit of the blocks this node builds. That is the block gas limit, or `miner_setGasLimit` if
+/// that is lower.
+///
+/// See <https://specs.optimism.io/protocol/jovian/exec-engine.html#da-footprint-block-limit>.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("transaction DA footprint {footprint} exceeds gas limit {gas_limit}")]
+pub struct DaFootprintExceedsGasLimit {
+    /// The transaction's DA footprint.
+    pub footprint: u64,
+    /// The gas limit it was checked against.
+    pub gas_limit: u64,
+}
+
+impl PoolTransactionError for DaFootprintExceedsGasLimit {
+    /// The limit may be this node's own `miner_setGasLimit`, which other nodes don't share, so a
+    /// peer relaying the transaction isn't necessarily misbehaving. Don't penalize it.
+    fn is_bad_transaction(&self) -> bool {
+        false
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -68,12 +102,19 @@ mod tests {
         true,
         false
     )]
-    #[case::pre_interop(InvalidCrossTx::CrossChainTxPreInterop, true, true)]
+    #[case::pre_interop(InvalidCrossTx::CrossChainTxPreInterop, true, false)]
+    #[case::no_filter(
+        InvalidCrossTx::ValidationError(InteropTxValidatorError::NoFilterConfigured),
+        true,
+        false
+    )]
+    #[case::too_many_entries(InvalidCrossTx::TooManyAccessEntries, true, false)]
     #[case::outer_failsafe(InvalidCrossTx::FailsafeEnabled, false, false)]
     #[case::quorum_not_reached(
         InvalidCrossTx::ValidationError(InteropTxValidatorError::QuorumNotReached {
             received: 1,
             required: 2,
+            cause: crate::interop_filter::NoQuorumCause::FilterUnavailable,
         }),
         false,
         false

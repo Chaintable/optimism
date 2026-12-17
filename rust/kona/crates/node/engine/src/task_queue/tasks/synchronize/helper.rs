@@ -1,0 +1,156 @@
+//! The `engine_forkchoiceUpdated` call, with no attributes, that the engine tasks share.
+
+use crate::{
+    EngineClient, EngineState, EngineSyncState, SynchronizeTaskError, state::EngineSyncStateUpdate,
+};
+use alloy_rpc_types_engine::{ForkchoiceState, INVALID_FORK_CHOICE_STATE_ERROR, PayloadStatusEnum};
+use op_alloy_provider::ext::engine::OpEngineApi;
+
+/// Applies `state_update` to the engine's sync state and synchronizes the execution layer's
+/// forkchoice with it, using an `engine_forkchoiceUpdated` call without payload attributes. An
+/// update that leaves the labels unchanged is skipped.
+///
+/// Engine tasks call this whenever they move the unsafe, safe, or finalized head. Forkchoice
+/// updates that start a block build are made by `start_build` instead.
+#[tracing::instrument(
+    name = "synchronize",
+    target = "engine",
+    level = "info",
+    skip_all,
+    fields(?state_update, forkchoice = tracing::field::Empty)
+)]
+pub(in crate::task_queue) async fn synchronize(
+    client: &EngineClient,
+    state: &mut EngineState,
+    state_update: EngineSyncStateUpdate,
+) -> Result<(), SynchronizeTaskError> {
+    let new_sync_state = state.sync_state.apply_update(state_update);
+
+    // A forkchoice update is not needed once the initial forkchoice state has been emitted and the
+    // update leaves the labels unchanged.
+    //
+    // NOTE:
+    // We shouldn't retry the synchronization here. Since the `sync_state` is only updated inside
+    // `synchronize` (except inside the ConsolidateTask, when the block is not the last in the
+    // batch) - the engine would get stuck retrying the synchronization.
+    if state.sync_state != Default::default() && state.sync_state == new_sync_state {
+        debug!(target: "engine", ?new_sync_state, "No forkchoice update needed");
+        return Ok(());
+    }
+
+    send_and_apply_forkchoice(client, state, new_sync_state).await
+}
+
+/// Like [`synchronize`], but sends the forkchoice update even when it leaves the labels unchanged.
+///
+/// Unchanged labels do not prove that the execution layer holds their forkchoice: a `SYNCING`
+/// answer moves the labels too, and an execution layer that restarts can lose its forkchoice.
+#[tracing::instrument(
+    name = "synchronize_unconditionally",
+    target = "engine",
+    level = "info",
+    skip_all,
+    fields(?state_update, forkchoice = tracing::field::Empty)
+)]
+pub(in crate::task_queue) async fn synchronize_unconditionally(
+    client: &EngineClient,
+    state: &mut EngineState,
+    state_update: EngineSyncStateUpdate,
+) -> Result<(), SynchronizeTaskError> {
+    let new_sync_state = state.sync_state.apply_update(state_update);
+    send_and_apply_forkchoice(client, state, new_sync_state).await
+}
+
+/// Sends the forkchoice of `new_sync_state` and, once the execution layer accepts it, makes it the
+/// engine's sync state.
+async fn send_and_apply_forkchoice(
+    client: &EngineClient,
+    state: &mut EngineState,
+    new_sync_state: EngineSyncState,
+) -> Result<(), SynchronizeTaskError> {
+    // Check if the head is behind the finalized head.
+    if new_sync_state.unsafe_head().block_info.number <
+        new_sync_state.finalized_head().block_info.number
+    {
+        return Err(SynchronizeTaskError::FinalizedAheadOfUnsafe {
+            unsafe_head: new_sync_state.unsafe_head().block_info.number,
+            finalized: new_sync_state.finalized_head().block_info.number,
+        });
+    }
+
+    // Neither safe label may sit below the finalized head.
+    for (label, head) in
+        [("local-safe", new_sync_state.local_safe_head()), ("safe", new_sync_state.safe_head())]
+    {
+        new_sync_state
+            .ensure_not_behind_finality(head.block_info.number)
+            .map_err(|violation| SynchronizeTaskError::FinalizedAheadOfSafe { label, violation })?;
+    }
+
+    // Send the forkchoice update through the input.
+    let forkchoice = new_sync_state.create_forkchoice_state();
+    tracing::Span::current().record("forkchoice", tracing::field::debug(forkchoice));
+    let status = send_forkchoice(client, forkchoice).await?;
+    let is_valid = match status {
+        PayloadStatusEnum::Valid => true,
+        // The execution layer does not have the head yet, and syncs toward it.
+        PayloadStatusEnum::Syncing => false,
+        status => return Err(SynchronizeTaskError::UnexpectedPayloadStatus(status)),
+    };
+
+    // Record whether the execution layer applied the forkchoice, and whether its sync has
+    // finished, which only a `VALID` answer marks and nothing clears.
+    state.el_applied_last_forkchoice = is_valid;
+    if is_valid && !state.el_sync_finished {
+        info!(target: "engine", "Finished execution layer sync.");
+        state.el_sync_finished = true;
+    }
+
+    // Apply the new sync state to the engine state.
+    state.sync_state = new_sync_state;
+
+    Ok(())
+}
+
+/// Sends `forkchoice` to undo a forkchoice update that the execution layer made canonical before
+/// rejecting it, and returns the execution layer's answer. Neither the engine state nor its record
+/// of the execution layer's sync changes.
+pub(in crate::task_queue) async fn restore_forkchoice(
+    client: &EngineClient,
+    forkchoice: ForkchoiceState,
+) -> Result<PayloadStatusEnum, SynchronizeTaskError> {
+    let status = send_forkchoice(client, forkchoice).await.inspect_err(|err| {
+        debug!(target: "engine", ?forkchoice, ?err, "Restoring a forkchoice failed");
+    })?;
+    info!(target: "engine", ?forkchoice, ?status, "Restored a forkchoice on the execution layer");
+    Ok(status)
+}
+
+/// Sends `forkchoice` to the execution layer, with no payload attributes, and returns its answer.
+/// Fails only when the call fails, or the execution layer refuses the forkchoice as inconsistent.
+async fn send_forkchoice(
+    client: &EngineClient,
+    forkchoice: ForkchoiceState,
+) -> Result<PayloadStatusEnum, SynchronizeTaskError> {
+    // NOTE: it doesn't matter which version we use here, because we're not sending any payload
+    // attributes. The forkchoice updated call is version agnostic if no payload attributes are
+    // provided.
+    let response = client.fork_choice_updated_v3(forkchoice, None).await;
+
+    let valid_response = response.map_err(|e| {
+        // Fatal forkchoice update error.
+        e.as_error_resp()
+            .and_then(|e| {
+                (e.code == INVALID_FORK_CHOICE_STATE_ERROR as i64)
+                    .then_some(SynchronizeTaskError::InvalidForkchoiceState)
+            })
+            .unwrap_or_else(|| SynchronizeTaskError::ForkchoiceUpdateFailed(e))
+    })?;
+
+    let status = valid_response.payload_status.status;
+    if status == PayloadStatusEnum::Syncing {
+        // If we're not building a new payload, we're driving EL sync.
+        debug!(target: "engine", "Attempting to update forkchoice state while EL syncing");
+    }
+    Ok(status)
+}

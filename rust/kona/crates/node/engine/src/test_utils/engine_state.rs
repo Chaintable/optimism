@@ -3,13 +3,17 @@ use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, b256};
 use kona_protocol::{BlockInfo, L2BlockInfo};
 
-/// Builder for creating test `EngineState` instances with sensible defaults
+/// Builder for creating test `EngineState` instances with sensible defaults.
+///
+/// An unset local-safe head equals the safe head, as on every chain before interop; tests of the
+/// local-safe and safe labels apart set it with [`Self::with_local_safe_head`].
 #[derive(Debug)]
 pub struct TestEngineStateBuilder {
     unsafe_head: L2BlockInfo,
     local_safe_head: Option<L2BlockInfo>,
     safe_head: Option<L2BlockInfo>,
     finalized_head: Option<L2BlockInfo>,
+    el_applied_last_forkchoice: bool,
     el_sync_finished: bool,
 }
 
@@ -33,6 +37,7 @@ impl TestEngineStateBuilder {
             local_safe_head: None,
             safe_head: None,
             finalized_head: None,
+            el_applied_last_forkchoice: true,
             el_sync_finished: true,
         }
     }
@@ -40,6 +45,12 @@ impl TestEngineStateBuilder {
     /// Sets the unsafe head
     pub const fn with_unsafe_head(mut self, block: L2BlockInfo) -> Self {
         self.unsafe_head = block;
+        self
+    }
+
+    /// Sets the local-safe head, which otherwise follows the safe head
+    pub const fn with_local_safe_head(mut self, block: L2BlockInfo) -> Self {
+        self.local_safe_head = Some(block);
         self
     }
 
@@ -55,9 +66,10 @@ impl TestEngineStateBuilder {
         self
     }
 
-    /// Sets whether EL sync is finished
-    #[allow(dead_code)]
+    /// Sets whether EL sync is finished. An execution layer still syncing has not applied the last
+    /// forkchoice either, so this sets both flags.
     pub const fn with_el_sync_finished(mut self, finished: bool) -> Self {
+        self.el_applied_last_forkchoice = finished;
         self.el_sync_finished = finished;
         self
     }
@@ -69,11 +81,14 @@ impl TestEngineStateBuilder {
         // Set unsafe head (required)
         state.sync_state = state.sync_state.apply_update(EngineSyncStateUpdate {
             unsafe_head: Some(self.unsafe_head),
-            local_safe_head: Some(self.local_safe_head.unwrap_or(self.unsafe_head)),
+            local_safe_head: Some(
+                self.local_safe_head.or(self.safe_head).unwrap_or(self.unsafe_head),
+            ),
             safe_head: Some(self.safe_head.unwrap_or(self.unsafe_head)),
             finalized_head: Some(self.finalized_head.unwrap_or(self.unsafe_head)),
         });
 
+        state.el_applied_last_forkchoice = self.el_applied_last_forkchoice;
         state.el_sync_finished = self.el_sync_finished;
         state
     }

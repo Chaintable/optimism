@@ -11,21 +11,17 @@ import (
 	"testing"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/addresses"
-	"github.com/ethereum-optimism/optimism/op-chain-ops/script"
-	"github.com/ethereum-optimism/optimism/op-chain-ops/script/forking"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/artifacts"
-	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/broadcaster"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/opcm"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/standard"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/state"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/testutil"
-	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/upgrade/embedded"
-	"github.com/ethereum-optimism/optimism/op-deployer/pkg/env"
 	"github.com/ethereum-optimism/optimism/op-service/ptr"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
 	"github.com/ethereum-optimism/optimism/op-service/testutils/devnet"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/lmittmann/w3"
@@ -37,6 +33,7 @@ func Test_makeDCI_OpcmAddress(t *testing.T) {
 	chainID := common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000300")
 	salt := common.HexToHash("0x1234567890123456789012345678901234567890123456789012345678901234")
 	superchainConfig := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	bridgeHook := common.HexToAddress("0x4444444444444444444444444444444444444444")
 
 	baseIntent := &state.Intent{
 		GlobalDeployOverrides: make(map[string]any),
@@ -52,7 +49,8 @@ func Test_makeDCI_OpcmAddress(t *testing.T) {
 			Proposer:          common.HexToAddress("0xEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"),
 			Challenger:        common.HexToAddress("0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
 		},
-		GasLimit: 60_000_000,
+		GasLimit:   60_000_000,
+		BridgeHook: &bridgeHook,
 	}
 
 	tests := []struct {
@@ -125,6 +123,7 @@ func Test_makeDCI_OpcmAddress(t *testing.T) {
 			require.Equal(t, common.Hash{}, got.CannonAbsolutePrestate)
 			require.Equal(t, opcm.DefaultStartingAnchorRoot.Root, got.StartingAnchorRoot.Root)
 			require.Equal(t, common.Big0, got.StartingAnchorRoot.L2SequenceNumber)
+			require.Equal(t, bridgeHook, got.BridgeHook)
 		})
 	}
 }
@@ -168,10 +167,11 @@ func Test_makeDCI_RejectsPermissionlessGameType(t *testing.T) {
 
 	tests := []struct {
 		name     string
-		gameType embedded.GameType
+		gameType opcm.GameType
 	}{
-		{name: "CANNON_KONA", gameType: embedded.GameTypeCannonKona},
-		{name: "SUPER_CANNON_KONA", gameType: embedded.GameTypeSuperCannonKona},
+		{name: "CANNON_KONA", gameType: opcm.GameTypeCannonKona},
+		{name: "SUPER_CANNON_KONA", gameType: opcm.GameTypeSuperCannonKona},
+		{name: "ZK_DISPUTE_GAME", gameType: opcm.GameTypeZKDisputeGame},
 	}
 
 	for _, tt := range tests {
@@ -187,13 +187,14 @@ func Test_makeDCI_RejectsPermissionlessGameType(t *testing.T) {
 	}
 }
 
-func TestExecuteOPChainDeploymentRejectsInvalidChainIDBeforeExecution(t *testing.T) {
+func TestExecuteOPChainDeploymentRejectsInvalidInputBeforeExecution(t *testing.T) {
 	chainID := common.HexToHash("0x0300")
 	otherChainID := common.HexToHash("0x0301")
 
 	tests := []struct {
 		name       string
 		l2ChainID  *big.Int
+		impls      *addresses.ImplementationsContracts
 		wantErrMsg string
 	}{
 		{
@@ -205,6 +206,23 @@ func TestExecuteOPChainDeploymentRejectsInvalidChainIDBeforeExecution(t *testing
 			name:       "mismatch",
 			l2ChainID:  otherChainID.Big(),
 			wantErrMsg: "does not match requested chain ID",
+		},
+		{
+			name:       "unknown implementations",
+			l2ChainID:  chainID.Big(),
+			wantErrMsg: "the implementations of OPCM",
+		},
+		{
+			name:       "only the OPCM recorded",
+			l2ChainID:  chainID.Big(),
+			impls:      &addresses.ImplementationsContracts{},
+			wantErrMsg: "the implementations of OPCM",
+		},
+		{
+			name:       "implementations of another OPCM",
+			l2ChainID:  chainID.Big(),
+			impls:      &addresses.ImplementationsContracts{OpcmV2Impl: common.Address{0x01}, MipsImpl: common.Address{0x02}},
+			wantErrMsg: "the implementations of OPCM",
 		},
 	}
 
@@ -226,7 +244,7 @@ func TestExecuteOPChainDeploymentRejectsInvalidChainIDBeforeExecution(t *testing
 				}},
 			}
 
-			result, err := ExecuteOPChainDeployment(&Env{}, st, chainID, dci)
+			result, err := ExecuteOPChainDeployment(&Env{}, st, chainID, dci, tt.impls)
 			require.ErrorContains(t, err, tt.wantErrMsg)
 			require.Equal(t, OPChainDeploymentResult{}, result)
 			require.Equal(t, expectedState, st)
@@ -245,13 +263,8 @@ func Test_makeDCI_RejectsInvalidInitialGameTypeBeforePermissionlessHandling(t *t
 	}{
 		{
 			name:     "CANNON",
-			gameType: uint32(embedded.GameTypeCannon),
+			gameType: uint32(opcm.GameTypeCannon),
 			wantErr:  "unsupported initial dispute game type 0",
-		},
-		{
-			name:     "ZK_DISPUTE_GAME",
-			gameType: uint32(embedded.GameTypeZKDisputeGame),
-			wantErr:  "unsupported initial dispute game type 10",
 		},
 		{
 			name:     "unknown",
@@ -280,20 +293,16 @@ func TestRecordOPChainDeploymentRejectsUninitializedResult(t *testing.T) {
 	require.ErrorContains(t, err, "uninitialized OP chain deployment result")
 }
 
-func TestRecordOPChainDeploymentRecordsBoundChainWithoutImplementations(t *testing.T) {
+func TestRecordOPChainDeploymentRecordsOnlyBoundChain(t *testing.T) {
 	chainID := common.HexToHash("0x0300")
 	otherChainID := common.HexToHash("0x0301")
 
 	var contracts addresses.OpChainContracts
 	contracts.SystemConfigProxy = common.HexToAddress("0x1111111111111111111111111111111111111111")
 
-	var readback opcm.ReadImplementationAddressesOutput
-	readback.SystemConfig = common.HexToAddress("0x2222222222222222222222222222222222222222")
-
 	result := OPChainDeploymentResult{
 		chainID:     chainID,
 		contracts:   contracts,
-		readback:    readback,
 		initialized: true,
 	}
 	st := &state.State{
@@ -308,7 +317,7 @@ func TestRecordOPChainDeploymentRecordsBoundChainWithoutImplementations(t *testi
 				Deployed: ptr.New(false),
 			},
 		},
-		ImplementationsDeployment: nil,
+		ImplementationsDeployment: &addresses.ImplementationsContracts{SystemConfigImpl: common.Address{0x22}},
 	}
 
 	require.NoError(t, RecordOPChainDeployment(st, result))
@@ -323,7 +332,7 @@ func TestRecordOPChainDeploymentRecordsBoundChainWithoutImplementations(t *testi
 	require.False(t, *otherChain.Deployed)
 	var emptyContracts addresses.OpChainContracts
 	require.Equal(t, emptyContracts, otherChain.OpChainContracts)
-	require.Nil(t, st.ImplementationsDeployment)
+	require.Equal(t, &addresses.ImplementationsContracts{SystemConfigImpl: common.Address{0x22}}, st.ImplementationsDeployment)
 
 	afterFirstRecord, err := json.Marshal(st)
 	require.NoError(t, err)
@@ -331,30 +340,6 @@ func TestRecordOPChainDeploymentRecordsBoundChainWithoutImplementations(t *testi
 	afterSecondRecord, err := json.Marshal(st)
 	require.NoError(t, err)
 	require.Equal(t, afterFirstRecord, afterSecondRecord)
-}
-
-func TestRecordOPChainDeploymentAppliesImplementationReadback(t *testing.T) {
-	chainID := common.HexToHash("0x0300")
-
-	var readback opcm.ReadImplementationAddressesOutput
-	readback.SystemConfig = common.HexToAddress("0x1111111111111111111111111111111111111111")
-	readback.SuperFaultDisputeGame = common.HexToAddress("0x2222222222222222222222222222222222222222")
-	readback.SP1PlonkAdapter = common.HexToAddress("0x3333333333333333333333333333333333333333")
-
-	var contracts addresses.OpChainContracts
-	result := OPChainDeploymentResult{
-		chainID:     chainID,
-		contracts:   contracts,
-		readback:    readback,
-		initialized: true,
-	}
-	var implementations addresses.ImplementationsContracts
-	st := &state.State{ImplementationsDeployment: &implementations}
-
-	require.NoError(t, RecordOPChainDeployment(st, result))
-	require.Equal(t, readback.SystemConfig, st.ImplementationsDeployment.SystemConfigImpl)
-	require.Equal(t, readback.SuperFaultDisputeGame, st.ImplementationsDeployment.SuperFaultDisputeGameImpl)
-	require.Equal(t, readback.SP1PlonkAdapter, st.ImplementationsDeployment.SP1PlonkAdapterImpl)
 }
 
 func TestChainContractsForRecordedStatePreservesPreparedAddresses(t *testing.T) {
@@ -367,14 +352,15 @@ func TestChainContractsForRecordedStatePreservesPreparedAddresses(t *testing.T) 
 			PermissionedDisputeGameImpl: common.Address{0x03},
 		},
 	}
-	var readback opcm.ReadImplementationAddressesOutput
-	readback.FaultDisputeGame = common.Address{0x04}
-	readback.PermissionedDisputeGame = common.Address{0x05}
+	impls := &addresses.ImplementationsContracts{
+		FaultDisputeGameImpl:        common.Address{0x04},
+		PermissionedDisputeGameImpl: common.Address{0x05},
+	}
 
-	recorded := chainContractsForRecordedState(readback, prepared)
+	recorded := chainContractsForRecordedState(impls, prepared)
 	require.Equal(t, prepared.SystemConfigProxy, recorded.SystemConfigProxy)
-	require.Equal(t, readback.FaultDisputeGame, recorded.FaultDisputeGameImpl)
-	require.Equal(t, readback.PermissionedDisputeGame, recorded.PermissionedDisputeGameImpl)
+	require.Equal(t, impls.FaultDisputeGameImpl, recorded.FaultDisputeGameImpl)
+	require.Equal(t, impls.PermissionedDisputeGameImpl, recorded.PermissionedDisputeGameImpl)
 	require.Equal(t, common.Address{0x02}, prepared.FaultDisputeGameImpl)
 	require.Equal(t, common.Address{0x03}, prepared.PermissionedDisputeGameImpl)
 }
@@ -384,17 +370,22 @@ func TestBuildContinuationDCI_PermissionlessInputs(t *testing.T) {
 
 	tests := []struct {
 		name             string
-		gameType         embedded.GameType
+		gameType         opcm.GameType
 		expectedFallback common.Hash
 	}{
 		{
 			name:             "CANNON_KONA",
-			gameType:         embedded.GameTypeCannonKona,
+			gameType:         opcm.GameTypeCannonKona,
 			expectedFallback: opcm.PermissionedCannonFallbackPrestatePlaceholder,
 		},
 		{
 			name:             "SUPER_CANNON_KONA",
-			gameType:         embedded.GameTypeSuperCannonKona,
+			gameType:         opcm.GameTypeSuperCannonKona,
+			expectedFallback: common.Hash{},
+		},
+		{
+			name:             "ZK_DISPUTE_GAME",
+			gameType:         opcm.GameTypeZKDisputeGame,
 			expectedFallback: common.Hash{},
 		},
 	}
@@ -402,9 +393,12 @@ func TestBuildContinuationDCI_PermissionlessInputs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			intent, chain, st := continuationDCITestInputs(chainID, tt.gameType)
+			bridgeHook := common.HexToAddress("0x6666666666666666666666666666666666666666")
+			chain.BridgeHook = &bridgeHook
 
 			got, err := BuildContinuationDCI(chainID, st)
 			require.NoError(t, err)
+			require.Equal(t, bridgeHook, got.BridgeHook)
 			require.Equal(t, uint32(tt.gameType), got.DisputeGameType)
 			require.Equal(t, st.Chains[0].Prestate, got.DisputeAbsolutePrestate)
 			require.Equal(t, st.Chains[0].StartingAnchorRoot.Root, got.StartingAnchorRoot.Root)
@@ -423,9 +417,20 @@ func TestBuildContinuationDCI_PermissionlessInputs(t *testing.T) {
 	}
 }
 
+func TestBuildContinuationDCI_ZKGameParams(t *testing.T) {
+	chainID := common.HexToHash("0x0300")
+	_, _, st := continuationDCITestInputs(chainID, opcm.GameTypeZKDisputeGame)
+
+	got, err := BuildContinuationDCI(chainID, st)
+	require.NoError(t, err)
+	require.Equal(t, standard.ZKGameMaxChallengeDuration, got.ZkMaxChallengeDuration)
+	require.Equal(t, standard.ZKGameMaxProveDuration, got.ZkMaxProveDuration)
+	require.Equal(t, big.NewInt(1e18), got.ZkChallengerBond)
+}
+
 func TestBuildContinuationDCI_PermissionedInputs(t *testing.T) {
 	chainID := common.HexToHash("0x0300")
-	intent, chain, st := continuationDCITestInputs(chainID, embedded.GameTypePermissionedCannon)
+	intent, chain, st := continuationDCITestInputs(chainID, opcm.GameTypePermissionedCannon)
 	proofPrestate := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	chain.DeployOverrides[state.FaultGameAbsolutePrestateOverrideKey] = proofPrestate
 
@@ -436,7 +441,7 @@ func TestBuildContinuationDCI_PermissionedInputs(t *testing.T) {
 	require.NoError(t, err)
 	second, err := BuildContinuationDCI(chainID, st)
 	require.NoError(t, err)
-	require.Equal(t, uint32(embedded.GameTypePermissionedCannon), got.DisputeGameType)
+	require.Equal(t, uint32(opcm.GameTypePermissionedCannon), got.DisputeGameType)
 	require.Equal(t, proofPrestate, got.DisputeAbsolutePrestate)
 	require.Equal(t, proofPrestate, got.CannonAbsolutePrestate)
 	require.Equal(t, opcm.DefaultStartingAnchorRoot.Root, got.StartingAnchorRoot.Root)
@@ -450,6 +455,18 @@ func TestBuildContinuationDCI_PermissionedInputs(t *testing.T) {
 	require.Equal(t, *intent.SuperchainConfigProxy, got.SuperchainConfig)
 	require.Nil(t, st.ImplementationsDeployment)
 	require.Nil(t, st.SuperchainDeployment)
+}
+
+func TestBuildContinuationDCI_RejectsInvalidCommittedPermissionedAnchor(t *testing.T) {
+	chainID := common.HexToHash("0x0300")
+	for _, gameType := range []opcm.GameType{opcm.GameTypePermissionedCannon, opcm.GameTypeSuperPermissioned} {
+		t.Run(fmt.Sprint(gameType), func(t *testing.T) {
+			_, _, st := continuationDCITestInputs(chainID, gameType)
+			st.Chains[0].StartingAnchorRoot.Root = common.Hash{}
+			_, err := BuildContinuationDCI(chainID, st)
+			require.ErrorContains(t, err, "no valid starting anchor")
+		})
+	}
 }
 
 func TestBuildContinuationDCI_FailClosedGates(t *testing.T) {
@@ -527,7 +544,7 @@ func TestBuildContinuationDCI_FailClosedGates(t *testing.T) {
 		{
 			name: "gate 7 rejects game type drift",
 			mutate: func(_ *state.Intent, chain *state.ChainIntent, _ *state.State) {
-				chain.DeployOverrides["respectedGameType"] = embedded.GameTypeSuperCannonKona
+				chain.DeployOverrides["respectedGameType"] = opcm.GameTypeSuperCannonKona
 			},
 			wantErrors: []string{"initial game type changed after prepare", "op-deployer prepare"},
 		},
@@ -586,7 +603,7 @@ func TestBuildContinuationDCI_FailClosedGates(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			intent, chain, st := continuationDCITestInputs(chainID, embedded.GameTypeCannonKona)
+			intent, chain, st := continuationDCITestInputs(chainID, opcm.GameTypeCannonKona)
 			tt.mutate(intent, chain, st)
 
 			_, err := BuildContinuationDCI(chainID, st)
@@ -643,7 +660,7 @@ func TestBuildContinuationDCI_UsesLateBoundPrestate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			intent, chain, st := continuationDCITestInputs(chainID, embedded.GameTypeCannonKona)
+			intent, chain, st := continuationDCITestInputs(chainID, opcm.GameTypeCannonKona)
 			prestate := st.Chains[0].Prestate
 			require.NotEqual(t, standard.DisputeAbsolutePrestate, prestate)
 			if tt.configure != nil {
@@ -661,7 +678,7 @@ func TestBuildContinuationDCI_LosslessAnchorSequenceTransport(t *testing.T) {
 	chainID := common.HexToHash("0x0300")
 
 	t.Run("uint64 max minus one is transported exactly", func(t *testing.T) {
-		_, _, st := continuationDCITestInputs(chainID, embedded.GameTypeCannonKona)
+		_, _, st := continuationDCITestInputs(chainID, opcm.GameTypeCannonKona)
 		st.Chains[0].StartingAnchorRoot.L2SequenceNumber = math.MaxUint64 - 1
 
 		got, err := BuildContinuationDCI(chainID, st)
@@ -674,7 +691,7 @@ func TestBuildContinuationDCI_LosslessAnchorSequenceTransport(t *testing.T) {
 	})
 
 	t.Run("uint64 max is rejected by the generic transport bound", func(t *testing.T) {
-		_, _, st := continuationDCITestInputs(chainID, embedded.GameTypeCannonKona)
+		_, _, st := continuationDCITestInputs(chainID, opcm.GameTypeCannonKona)
 		st.Chains[0].StartingAnchorRoot.L2SequenceNumber = math.MaxUint64
 
 		_, err := BuildContinuationDCI(chainID, st)
@@ -684,7 +701,7 @@ func TestBuildContinuationDCI_LosslessAnchorSequenceTransport(t *testing.T) {
 
 func continuationDCITestInputs(
 	chainID common.Hash,
-	gameType embedded.GameType,
+	gameType opcm.GameType,
 ) (*state.Intent, *state.ChainIntent, *state.State) {
 	opcmAddr := common.HexToAddress("0x2222222222222222222222222222222222222222")
 	superchainConfig := common.HexToAddress("0x3333333333333333333333333333333333333333")
@@ -704,6 +721,9 @@ func continuationDCITestInputs(
 		DeployOverrides: map[string]any{
 			"respectedGameType": gameType,
 		},
+	}
+	if gameType == opcm.GameTypeZKDisputeGame {
+		chain.DeployOverrides["zkGameChallengerBond"] = "0xde0b6b3a7640000"
 	}
 	intent := &state.Intent{
 		SuperchainConfigProxy: &superchainConfig,
@@ -741,17 +761,17 @@ func TestResolvePreparedGameType(t *testing.T) {
 		_, err := ResolvePreparedGameType(
 			&state.ChainIntent{ID: chainID},
 			&state.ChainState{ID: chainID},
-			uint32(embedded.GameTypePermissionedCannon),
+			uint32(opcm.GameTypePermissionedCannon),
 		)
 		require.ErrorContains(t, err, "no initial game type recorded by prepare")
 		require.ErrorContains(t, err, "rerun op-deployer prepare")
 	})
 
-	for _, gameType := range []embedded.GameType{
-		embedded.GameTypePermissionedCannon,
-		embedded.GameTypeSuperPermissioned,
-		embedded.GameTypeCannonKona,
-		embedded.GameTypeSuperCannonKona,
+	for _, gameType := range []opcm.GameType{
+		opcm.GameTypePermissionedCannon,
+		opcm.GameTypeSuperPermissioned,
+		opcm.GameTypeCannonKona,
+		opcm.GameTypeSuperCannonKona,
 	} {
 		t.Run(initialGameTypeName(uint32(gameType)), func(t *testing.T) {
 			chain := &state.ChainIntent{ID: chainID}
@@ -770,10 +790,10 @@ func TestResolvePreparedGameType(t *testing.T) {
 		chain := &state.ChainIntent{ID: chainID}
 		chainState := &state.ChainState{
 			ID:              chainID,
-			InitialGameType: ptr.New(uint32(embedded.GameTypePermissionedCannon)),
+			InitialGameType: ptr.New(uint32(opcm.GameTypePermissionedCannon)),
 		}
 
-		_, err := ResolvePreparedGameType(chain, chainState, uint32(embedded.GameTypeCannonKona))
+		_, err := ResolvePreparedGameType(chain, chainState, uint32(opcm.GameTypeCannonKona))
 		require.ErrorContains(t, err, "prepared PERMISSIONED_CANNON (1)")
 		require.ErrorContains(t, err, "intent CANNON_KONA (8)")
 		require.ErrorContains(t, err, "rerun op-deployer prepare")
@@ -785,30 +805,51 @@ func TestResolveChainProofParams(t *testing.T) {
 		got, err := ResolveChainProofParams(&state.Intent{}, &state.ChainIntent{})
 		require.NoError(t, err)
 		require.Equal(t, state.ChainProofParams{
-			DisputeGameType:         standard.DisputeGameType,
-			DisputeAbsolutePrestate: standard.DisputeAbsolutePrestate,
-			DisputeMaxGameDepth:     standard.DisputeMaxGameDepth,
-			DisputeSplitDepth:       standard.DisputeSplitDepth,
-			DisputeClockExtension:   standard.DisputeClockExtension,
-			DisputeMaxClockDuration: standard.DisputeMaxClockDuration,
+			DisputeGameType:                 standard.DisputeGameType,
+			DisputeAbsolutePrestate:         standard.DisputeAbsolutePrestate,
+			DisputeMaxGameDepth:             standard.DisputeMaxGameDepth,
+			DisputeSplitDepth:               standard.DisputeSplitDepth,
+			DisputeClockExtension:           standard.DisputeClockExtension,
+			DisputeMaxClockDuration:         standard.DisputeMaxClockDuration,
+			ProofMaturityDelaySeconds:       standard.ProofMaturityDelaySeconds,
+			DisputeGameFinalityDelaySeconds: standard.DisputeGameFinalityDelaySeconds,
+			WithdrawalDelaySeconds:          standard.WithdrawalDelaySeconds,
 		}, got)
+	})
+
+	t.Run("per-chain delays override global", func(t *testing.T) {
+		intent := &state.Intent{GlobalDeployOverrides: map[string]any{
+			"proofMaturityDelaySeconds":       uint64(2 * 86400),
+			"disputeGameFinalityDelaySeconds": uint64(86400),
+			"faultGameWithdrawalDelay":        uint64(86400),
+		}}
+		chain := &state.ChainIntent{DeployOverrides: map[string]any{
+			"proofMaturityDelaySeconds": uint64(3 * 86400),
+			"faultGameWithdrawalDelay":  uint64(2 * 86400),
+		}}
+
+		got, err := ResolveChainProofParams(intent, chain)
+		require.NoError(t, err)
+		require.Equal(t, uint64(3*86400), got.ProofMaturityDelaySeconds)
+		require.Equal(t, uint64(86400), got.DisputeGameFinalityDelaySeconds)
+		require.Equal(t, uint64(2*86400), got.WithdrawalDelaySeconds)
 	})
 
 	t.Run("chain overrides global", func(t *testing.T) {
 		globalPrestate := common.HexToHash("0x11")
 		intent := &state.Intent{GlobalDeployOverrides: map[string]any{
-			"respectedGameType":                        embedded.GameTypeCannonKona,
+			"respectedGameType":                        opcm.GameTypeCannonKona,
 			state.FaultGameAbsolutePrestateOverrideKey: globalPrestate,
 			"faultGameMaxDepth":                        uint64(101),
 		}}
 		chain := &state.ChainIntent{DeployOverrides: map[string]any{
-			"respectedGameType": embedded.GameTypeSuperCannonKona,
+			"respectedGameType": opcm.GameTypeSuperCannonKona,
 			"faultGameMaxDepth": uint64(202),
 		}}
 
 		got, err := ResolveChainProofParams(intent, chain)
 		require.NoError(t, err)
-		require.Equal(t, uint32(embedded.GameTypeSuperCannonKona), got.DisputeGameType)
+		require.Equal(t, uint32(opcm.GameTypeSuperCannonKona), got.DisputeGameType)
 		require.Equal(t, globalPrestate, got.DisputeAbsolutePrestate)
 		require.Equal(t, uint64(202), got.DisputeMaxGameDepth)
 	})
@@ -832,22 +873,22 @@ func TestResolveInitialDeployRequirements(t *testing.T) {
 	}{
 		{
 			name:     "CANNON",
-			gameType: uint32(embedded.GameTypeCannon),
+			gameType: uint32(opcm.GameTypeCannon),
 			wantErr:  "unsupported initial dispute game type 0",
 		},
 		{
 			name:     "PERMISSIONED_CANNON",
-			gameType: uint32(embedded.GameTypePermissionedCannon),
+			gameType: uint32(opcm.GameTypePermissionedCannon),
 			want:     InitialDeployRequirements{},
 		},
 		{
 			name:     "SUPER_PERMISSIONED",
-			gameType: uint32(embedded.GameTypeSuperPermissioned),
+			gameType: uint32(opcm.GameTypeSuperPermissioned),
 			want:     InitialDeployRequirements{},
 		},
 		{
 			name:     "CANNON_KONA",
-			gameType: uint32(embedded.GameTypeCannonKona),
+			gameType: uint32(opcm.GameTypeCannonKona),
 			want: InitialDeployRequirements{
 				Permissionless:   true,
 				RequiresPrestate: true,
@@ -855,7 +896,7 @@ func TestResolveInitialDeployRequirements(t *testing.T) {
 		},
 		{
 			name:     "SUPER_CANNON_KONA",
-			gameType: uint32(embedded.GameTypeSuperCannonKona),
+			gameType: uint32(opcm.GameTypeSuperCannonKona),
 			want: InitialDeployRequirements{
 				Permissionless:   true,
 				RequiresPrestate: true,
@@ -863,8 +904,11 @@ func TestResolveInitialDeployRequirements(t *testing.T) {
 		},
 		{
 			name:     "ZK_DISPUTE_GAME",
-			gameType: uint32(embedded.GameTypeZKDisputeGame),
-			wantErr:  "unsupported initial dispute game type 10",
+			gameType: uint32(opcm.GameTypeZKDisputeGame),
+			want: InitialDeployRequirements{
+				Permissionless:   true,
+				RequiresPrestate: true,
+			},
 		},
 		{
 			name:     "unknown",
@@ -895,13 +939,14 @@ func TestValidateInitialGameTypeForOPCM(t *testing.T) {
 
 	// Mirrors DeployOPChain.s.sol: GameTypes.isSuperGame(gameType) == isSuperRoot.
 	tests := []struct {
-		gameType embedded.GameType
+		gameType opcm.GameType
 		superOK  bool
 	}{
-		{embedded.GameTypePermissionedCannon, false},
-		{embedded.GameTypeCannonKona, false},
-		{embedded.GameTypeSuperPermissioned, true},
-		{embedded.GameTypeSuperCannonKona, true},
+		{opcm.GameTypePermissionedCannon, false},
+		{opcm.GameTypeCannonKona, false},
+		{opcm.GameTypeSuperPermissioned, true},
+		{opcm.GameTypeSuperCannonKona, true},
+		{opcm.GameTypeZKDisputeGame, true},
 	}
 	for _, tt := range tests {
 		t.Run(initialGameTypeName(uint32(tt.gameType)), func(t *testing.T) {
@@ -916,14 +961,14 @@ func TestValidateInitialGameTypeForOPCM(t *testing.T) {
 				require.ErrorContains(t, err, "CANNON_KONA (8) or PERMISSIONED_CANNON (1)")
 			} else {
 				require.ErrorContains(t, err, "SUPER_ROOT_GAMES_MIGRATION enabled")
-				require.ErrorContains(t, err, "SUPER_CANNON_KONA (9) or SUPER_PERMISSIONED (5)")
+				require.ErrorContains(t, err, "SUPER_CANNON_KONA (9) or ZK_DISPUTE_GAME (10) or SUPER_PERMISSIONED (5)")
 			}
 		})
 	}
 
 	t.Run("unsupported selector", func(t *testing.T) {
 		for _, superRoot := range []bool{false, true} {
-			err := ValidateInitialGameTypeForOPCM(uint32(embedded.GameTypeCannon), superRoot, opcmAddr)
+			err := ValidateInitialGameTypeForOPCM(uint32(opcm.GameTypeCannon), superRoot, opcmAddr)
 			require.ErrorContains(t, err, "unsupported initial dispute game type 0")
 		}
 	})
@@ -938,31 +983,55 @@ func TestValidateInitialGameTypeSet(t *testing.T) {
 		{name: "empty"},
 		{
 			name:      "all CANNON_KONA",
-			gameTypes: []uint32{uint32(embedded.GameTypeCannonKona), uint32(embedded.GameTypeCannonKona)},
+			gameTypes: []uint32{uint32(opcm.GameTypeCannonKona), uint32(opcm.GameTypeCannonKona)},
 		},
 		{
 			name:      "all SUPER_CANNON_KONA",
-			gameTypes: []uint32{uint32(embedded.GameTypeSuperCannonKona), uint32(embedded.GameTypeSuperCannonKona)},
+			gameTypes: []uint32{uint32(opcm.GameTypeSuperCannonKona), uint32(opcm.GameTypeSuperCannonKona)},
 		},
 		{
 			name:      "all PERMISSIONED_CANNON",
-			gameTypes: []uint32{uint32(embedded.GameTypePermissionedCannon), uint32(embedded.GameTypePermissionedCannon)},
+			gameTypes: []uint32{uint32(opcm.GameTypePermissionedCannon), uint32(opcm.GameTypePermissionedCannon)},
 		},
 		{
 			// These two need opposite settings of the OPCM's SUPER_ROOT_GAMES_MIGRATION bit.
 			name: "mixed",
 			gameTypes: []uint32{
-				uint32(embedded.GameTypeCannonKona),
-				uint32(embedded.GameTypeSuperCannonKona),
+				uint32(opcm.GameTypeCannonKona),
+				uint32(opcm.GameTypeSuperCannonKona),
 			},
-			wantErr: "an intent cannot mix CANNON_KONA and SUPER_CANNON_KONA initial games",
+			wantErr: "an intent can have only one permissionless initial game type (CANNON_KONA, SUPER_CANNON_KONA or ZK_DISPUTE_GAME)",
+		},
+		{
+			name: "CANNON_KONA alongside ZK_DISPUTE_GAME",
+			gameTypes: []uint32{
+				uint32(opcm.GameTypeCannonKona),
+				uint32(opcm.GameTypeZKDisputeGame),
+			},
+			wantErr: "an intent can have only one permissionless initial game type (CANNON_KONA, SUPER_CANNON_KONA or ZK_DISPUTE_GAME)",
+		},
+		{
+			name: "SUPER_CANNON_KONA alongside ZK_DISPUTE_GAME",
+			gameTypes: []uint32{
+				uint32(opcm.GameTypeSuperCannonKona),
+				uint32(opcm.GameTypeZKDisputeGame),
+			},
+			wantErr: "an intent can have only one permissionless initial game type (CANNON_KONA, SUPER_CANNON_KONA or ZK_DISPUTE_GAME)",
+		},
+		{
+			name: "SUPER_PERMISSIONED alongside ZK_DISPUTE_GAME",
+			gameTypes: []uint32{
+				uint32(opcm.GameTypeSuperPermissioned),
+				uint32(opcm.GameTypeZKDisputeGame),
+				uint32(opcm.GameTypeZKDisputeGame),
+			},
 		},
 		{
 			// Allowed: the OPCM bit promotes the permissioned chain to SUPER_PERMISSIONED.
 			name: "PERMISSIONED_CANNON alongside SUPER_CANNON_KONA",
 			gameTypes: []uint32{
-				uint32(embedded.GameTypePermissionedCannon),
-				uint32(embedded.GameTypeSuperCannonKona),
+				uint32(opcm.GameTypePermissionedCannon),
+				uint32(opcm.GameTypeSuperCannonKona),
 			},
 		},
 	}
@@ -982,13 +1051,14 @@ func TestValidateInitialGameTypeSet(t *testing.T) {
 func TestIsSuperGameType(t *testing.T) {
 	tests := []struct {
 		name     string
-		gameType embedded.GameType
+		gameType opcm.GameType
 		expected bool
 	}{
-		{name: "SUPER_CANNON_KONA", gameType: embedded.GameTypeSuperCannonKona, expected: true},
-		{name: "CANNON_KONA", gameType: embedded.GameTypeCannonKona, expected: false},
-		{name: "PERMISSIONED_CANNON", gameType: embedded.GameTypePermissionedCannon, expected: false},
-		{name: "SUPER_PERMISSIONED", gameType: embedded.GameTypeSuperPermissioned, expected: false},
+		{name: "SUPER_CANNON_KONA", gameType: opcm.GameTypeSuperCannonKona, expected: true},
+		{name: "CANNON_KONA", gameType: opcm.GameTypeCannonKona, expected: false},
+		{name: "PERMISSIONED_CANNON", gameType: opcm.GameTypePermissionedCannon, expected: false},
+		{name: "SUPER_PERMISSIONED", gameType: opcm.GameTypeSuperPermissioned, expected: true},
+		{name: "ZK_DISPUTE_GAME", gameType: opcm.GameTypeZKDisputeGame, expected: true},
 	}
 
 	for _, tt := range tests {
@@ -1002,27 +1072,32 @@ func TestBuildDeployOPChainInputCannonAbsolutePrestate(t *testing.T) {
 	selectedPrestate := common.HexToHash("0x1234")
 	tests := []struct {
 		name     string
-		gameType embedded.GameType
+		gameType opcm.GameType
 		want     common.Hash
 	}{
 		{
 			name:     "PERMISSIONED_CANNON mirrors selected prestate",
-			gameType: embedded.GameTypePermissionedCannon,
+			gameType: opcm.GameTypePermissionedCannon,
 			want:     selectedPrestate,
 		},
 		{
 			name:     "CANNON_KONA uses canonical fallback",
-			gameType: embedded.GameTypeCannonKona,
+			gameType: opcm.GameTypeCannonKona,
 			want:     opcm.PermissionedCannonFallbackPrestatePlaceholder,
 		},
 		{
 			name:     "SUPER_CANNON_KONA leaves unread field zero",
-			gameType: embedded.GameTypeSuperCannonKona,
+			gameType: opcm.GameTypeSuperCannonKona,
 			want:     common.Hash{},
 		},
 		{
 			name:     "SUPER_PERMISSIONED leaves unread field zero",
-			gameType: embedded.GameTypeSuperPermissioned,
+			gameType: opcm.GameTypeSuperPermissioned,
+			want:     common.Hash{},
+		},
+		{
+			name:     "ZK_DISPUTE_GAME leaves unread field zero",
+			gameType: opcm.GameTypeZKDisputeGame,
 			want:     common.Hash{},
 		},
 	}
@@ -1043,12 +1118,13 @@ func TestBuildDeployOPChainInputCannonAbsolutePrestate(t *testing.T) {
 				0,
 				opcm.Proposal{},
 				&state.ChainIntent{},
+				new(big.Int),
 			)
 
 			require.Equal(t, uint32(tt.gameType), got.DisputeGameType)
 			require.Equal(t, selectedPrestate, got.DisputeAbsolutePrestate)
 			require.Equal(t, tt.want, got.CannonAbsolutePrestate)
-			if tt.gameType == embedded.GameTypeCannonKona {
+			if tt.gameType == opcm.GameTypeCannonKona {
 				require.NotEqual(t, got.DisputeAbsolutePrestate, got.CannonAbsolutePrestate)
 			}
 		})
@@ -1097,7 +1173,6 @@ func TestDeployOPChain_WithForge(t *testing.T) {
 
 	forgeClient := testutil.NewForgeClient(t, fmt.Sprintf("%v", embeddedArtifactsFS))
 
-	_, afacts := testutil.LocalArtifacts(t)
 	lgr := testlog.Logger(t, slog.LevelInfo)
 	anvil, err := devnet.NewAnvil(lgr)
 	require.NoError(t, err)
@@ -1112,33 +1187,6 @@ func TestDeployOPChain_WithForge(t *testing.T) {
 	l1RPC, err := rpc.Dial(l1RPCUrl)
 	require.NoError(t, err)
 	l1Client := ethclient.NewClient(l1RPC)
-
-	host, err := env.DefaultScriptHost(
-		broadcaster.NoopBroadcaster(),
-		lgr,
-		common.Address{'D'},
-		afacts,
-		script.WithForkHook(func(cfg *script.ForkConfig) (forking.ForkSource, error) {
-			src, err := forking.RPCSourceByNumber(cfg.URLOrAlias, l1RPC, *cfg.BlockNumber)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create RPC fork source: %w", err)
-			}
-			return forking.Cache(src), nil
-		}),
-	)
-	require.NoError(t, err)
-
-	latest, err := l1Client.HeaderByNumber(ctx, nil)
-	require.NoError(t, err)
-
-	_, err = host.CreateSelectFork(
-		script.ForkWithURLOrAlias("main"),
-		script.ForkWithBlockNumberU256(latest.Number),
-	)
-	require.NoError(t, err)
-
-	// Load scripts
-	opcmScripts := &opcm.Scripts{}
 
 	chainID := common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000300")
 	salt := common.HexToHash("0x1234567890123456789012345678901234567890123456789012345678901234")
@@ -1173,20 +1221,21 @@ func TestDeployOPChain_WithForge(t *testing.T) {
 	}
 
 	pEnv := &Env{
-		Logger:       lgr,
-		Scripts:      opcmScripts,
-		ForgeClient:  forgeClient,
-		UseForge:     true,
-		Context:      ctx,
-		Broadcaster:  broadcaster.NoopBroadcaster(),
-		StateWriter:  NoopStateWriter(),
-		L1ScriptHost: host,
-		L1RPCUrl:     l1RPCUrl,
-		PrivateKey:   privateKey,
+		Logger:      lgr,
+		L1Client:    l1Client,
+		Forge:       &opcm.ForgeEnv{Client: forgeClient, Context: ctx, L1RPCUrl: l1RPCUrl, PrivateKey: privateKey},
+		Context:     ctx,
+		StateWriter: NoopStateWriter(),
 	}
 
 	err = DeploySuperchain(pEnv, intent, st)
 	require.NoError(t, err)
+
+	// DeployImplementations requires a raw SP1 verifier contract on the L1 that Forge broadcasts to.
+	deployerKey, err := crypto.HexToECDSA(privateKey)
+	require.NoError(t, err)
+	_, afacts := testutil.LocalArtifacts(t)
+	intent.GlobalDeployOverrides["sp1Verifier"] = testutil.DeployMockSP1Verifier(t, l1Client, deployerKey, afacts)
 
 	err = DeployImplementations(pEnv, intent, st)
 	require.NoError(t, err)
@@ -1212,36 +1261,43 @@ func TestDeployOPChain_WithForge(t *testing.T) {
 	}
 	secondChainID := common.BigToHash(new(big.Int).Add(chainID.Big(), big.NewInt(1)))
 	secondDCI := opcm.DeployOPChainInput{
-		OpChainProxyAdminOwner:       common.Address{'A'},
-		SystemConfigOwner:            common.Address{'B'},
-		Batcher:                      common.Address{'C'},
-		UnsafeBlockSigner:            common.Address{'D'},
-		Proposer:                     common.Address{'E'},
-		Challenger:                   common.Address{'F'},
-		BasefeeScalar:                standard.BasefeeScalar,
-		BlobBaseFeeScalar:            standard.BlobBaseFeeScalar,
-		L2ChainId:                    secondChainID.Big(),
-		Opcm:                         st.ImplementationsDeployment.OpcmV2Impl,
-		SaltMixer:                    "starting-anchor-root-regression",
-		GasLimit:                     60_000_000,
-		DisputeGameType:              standard.DisputeGameType,
-		DisputeAbsolutePrestate:      standard.DisputeAbsolutePrestate,
-		StartingAnchorRoot:           startingAnchorRoot,
-		CannonAbsolutePrestate:       standard.DisputeAbsolutePrestate,
-		DisputeMaxGameDepth:          new(big.Int).SetUint64(standard.DisputeMaxGameDepth),
-		DisputeSplitDepth:            new(big.Int).SetUint64(standard.DisputeSplitDepth),
-		DisputeClockExtension:        standard.DisputeClockExtension,
-		DisputeMaxClockDuration:      standard.DisputeMaxClockDuration,
-		AllowCustomDisputeParameters: false,
-		OperatorFeeScalar:            0,
-		OperatorFeeConstant:          0,
-		SuperchainConfig:             st.SuperchainDeployment.SuperchainConfigProxy,
-		UseCustomGasToken:            false,
+		OpChainProxyAdminOwner:          common.Address{'A'},
+		SystemConfigOwner:               common.Address{'B'},
+		Batcher:                         common.Address{'C'},
+		UnsafeBlockSigner:               common.Address{'D'},
+		Proposer:                        common.Address{'E'},
+		Challenger:                      common.Address{'F'},
+		BasefeeScalar:                   standard.BasefeeScalar,
+		BlobBaseFeeScalar:               standard.BlobBaseFeeScalar,
+		L2ChainId:                       secondChainID.Big(),
+		Opcm:                            st.ImplementationsDeployment.OpcmV2Impl,
+		SaltMixer:                       "starting-anchor-root-regression",
+		GasLimit:                        60_000_000,
+		DisputeGameType:                 standard.DisputeGameType,
+		DisputeAbsolutePrestate:         standard.DisputeAbsolutePrestate,
+		StartingAnchorRoot:              startingAnchorRoot,
+		CannonAbsolutePrestate:          standard.DisputeAbsolutePrestate,
+		DisputeMaxGameDepth:             new(big.Int).SetUint64(standard.DisputeMaxGameDepth),
+		DisputeSplitDepth:               new(big.Int).SetUint64(standard.DisputeSplitDepth),
+		DisputeClockExtension:           standard.DisputeClockExtension,
+		DisputeMaxClockDuration:         standard.DisputeMaxClockDuration,
+		AllowCustomDisputeParameters:    false,
+		ZkMaxChallengeDuration:          0,
+		ZkMaxProveDuration:              0,
+		ZkChallengerBond:                new(big.Int),
+		OperatorFeeScalar:               0,
+		OperatorFeeConstant:             0,
+		SuperchainConfig:                st.SuperchainDeployment.SuperchainConfigProxy,
+		UseCustomGasToken:               false,
+		ProofMaturityDelaySeconds:       new(big.Int).SetUint64(standard.ProofMaturityDelaySeconds),
+		DisputeGameFinalityDelaySeconds: new(big.Int).SetUint64(standard.DisputeGameFinalityDelaySeconds),
+		WithdrawalDelaySeconds:          new(big.Int).SetUint64(standard.WithdrawalDelaySeconds),
+		BridgeHook:                      common.Address{},
 	}
 	beforeExecution, err := json.Marshal(st)
 	require.NoError(t, err)
 
-	deploymentResult, err := ExecuteOPChainDeployment(pEnv, st, secondChainID, secondDCI)
+	deploymentResult, err := ExecuteOPChainDeployment(pEnv, st, secondChainID, secondDCI, st.ImplementationsDeployment)
 	require.NoError(t, err)
 	afterExecution, err := json.Marshal(st)
 	require.NoError(t, err)

@@ -12,8 +12,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
+	gethforks "github.com/ethereum/go-ethereum/params/forks"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	altda "github.com/ethereum-optimism/optimism/op-alt-da"
@@ -23,6 +23,7 @@ import (
 	opparams "github.com/ethereum-optimism/optimism/op-node/params"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 )
 
 var (
@@ -264,13 +265,13 @@ type GasPriceOracleDeployConfig struct {
 	// Deprecated: Since Ecotone, this field is superseded by GasPriceOracleBaseFeeScalar and GasPriceOracleBlobBaseFeeScalar.
 	GasPriceOracleScalar uint64 `json:"gasPriceOracleScalar"`
 	// GasPriceOracleBaseFeeScalar represents the value of the base fee scalar used for fee calculations.
-	GasPriceOracleBaseFeeScalar uint32 `json:"gasPriceOracleBaseFeeScalar" evm:"basefeeScalar"`
+	GasPriceOracleBaseFeeScalar uint32 `json:"gasPriceOracleBaseFeeScalar"`
 	// GasPriceOracleBlobBaseFeeScalar represents the value of the blob base fee scalar used for fee calculations.
-	GasPriceOracleBlobBaseFeeScalar uint32 `json:"gasPriceOracleBlobBaseFeeScalar" evm:"blobbasefeeScalar"`
+	GasPriceOracleBlobBaseFeeScalar uint32 `json:"gasPriceOracleBlobBaseFeeScalar"`
 	// GasPriceOracleOperatorFeeScalar represents the value of the operator fee scalar used for fee calculations.
-	GasPriceOracleOperatorFeeScalar uint32 `json:"gasPriceOracleOperatorFeeScalar" evm:"operatorfeeScalar"`
+	GasPriceOracleOperatorFeeScalar uint32 `json:"gasPriceOracleOperatorFeeScalar"`
 	// GasPriceOracleOperatorFeeConstant represents the value of the operator fee constant used for fee calculations.
-	GasPriceOracleOperatorFeeConstant uint64 `json:"gasPriceOracleOperatorFeeConstant" evm:"operatorfeeConstant"`
+	GasPriceOracleOperatorFeeConstant uint64 `json:"gasPriceOracleOperatorFeeConstant"`
 }
 
 var _ ConfigChecker = (*GasPriceOracleDeployConfig)(nil)
@@ -343,7 +344,7 @@ func (d *GasTokenDeployConfig) Check(log log.Logger) error {
 // OperatorDeployConfig configures the hot-key addresses for operations such as sequencing and batch-submission.
 type OperatorDeployConfig struct {
 	// P2PSequencerAddress is the address of the key the sequencer uses to sign blocks on the P2P layer.
-	P2PSequencerAddress common.Address `json:"p2pSequencerAddress" evm:"p2pSequencerAddress"`
+	P2PSequencerAddress common.Address `json:"p2pSequencerAddress"`
 	// BatchSenderAddress represents the initial sequencer account that authorizes batches.
 	// Transactions sent from this account to the batch inbox address are considered valid.
 	BatchSenderAddress common.Address `json:"batchSenderAddress"`
@@ -444,6 +445,8 @@ type UpgradeScheduleDeployConfig struct {
 	L1BPO3TimeOffset *hexutil.Uint64 `json:"l1BPO3TimeOffset,omitempty"`
 	// When BPO4 activates. Relative to L1 genesis.
 	L1BPO4TimeOffset *hexutil.Uint64 `json:"l1BPO4TimeOffset,omitempty"`
+	// When Amsterdam activates. Relative to L1 genesis.
+	L1AmsterdamTimeOffset *hexutil.Uint64 `json:"l1AmsterdamTimeOffset,omitempty"`
 	// Blob schedule config.
 	L1BlobScheduleConfig *params.BlobScheduleConfig `json:"l1BlobScheduleConfig,omitempty"`
 }
@@ -488,6 +491,13 @@ func (d *UpgradeScheduleDeployConfig) ForkTimeOffset(fork rollup.ForkName) *uint
 	default:
 		panic(fmt.Sprintf("unknown fork: %s", fork))
 	}
+}
+
+// IsForkActive reports whether fork is active at timestamp on a chain whose L2 genesis is at
+// genesisTime.
+func (d *UpgradeScheduleDeployConfig) IsForkActive(fork rollup.ForkName, genesisTime, timestamp uint64) bool {
+	activation := offsetToUpgradeTime((*hexutil.Uint64)(d.ForkTimeOffset(fork)), genesisTime)
+	return activation != nil && timestamp >= *activation
 }
 
 func (d *UpgradeScheduleDeployConfig) SetForkTimeOffset(fork rollup.ForkName, offset *uint64) {
@@ -546,6 +556,36 @@ func (d *UpgradeScheduleDeployConfig) ActivateForkAtOffset(fork rollup.ForkName,
 // See also [ActivateForkAtOffset].
 func (d *UpgradeScheduleDeployConfig) ActivateForkAtGenesis(fork rollup.ForkName) {
 	d.ActivateForkAtOffset(fork, 0)
+}
+
+// DisableL1ForksAfter unschedules every L1 fork that activates after fork, for a dev L1 that runs
+// an older fork than the default. It panics for a fork the dev L1 genesis cannot schedule.
+func (d *UpgradeScheduleDeployConfig) DisableL1ForksAfter(fork gethforks.Fork) {
+	// In activation order (go-ethereum's CheckConfigForkOrder), which differs from the order of
+	// gethforks.Fork: Amsterdam precedes BPO3.
+	l1Forks := []struct {
+		fork   gethforks.Fork
+		offset **hexutil.Uint64
+	}{
+		{gethforks.Cancun, &d.L1CancunTimeOffset},
+		{gethforks.Prague, &d.L1PragueTimeOffset},
+		{gethforks.Osaka, &d.L1OsakaTimeOffset},
+		{gethforks.BPO1, &d.L1BPO1TimeOffset},
+		{gethforks.BPO2, &d.L1BPO2TimeOffset},
+		{gethforks.Amsterdam, &d.L1AmsterdamTimeOffset},
+		{gethforks.BPO3, &d.L1BPO3TimeOffset},
+		{gethforks.BPO4, &d.L1BPO4TimeOffset},
+	}
+	for i, f := range l1Forks {
+		if f.fork != fork {
+			continue
+		}
+		for _, later := range l1Forks[i+1:] {
+			*later.offset = nil
+		}
+		return
+	}
+	panic(fmt.Sprintf("the dev L1 genesis cannot schedule L1 fork %v", fork))
 }
 
 func (d *UpgradeScheduleDeployConfig) RegolithTime(genesisTime uint64) *uint64 {
@@ -711,6 +751,9 @@ type L2CoreDeployConfig struct {
 	// from. It is an override to set this value on legacy networks where it is not set by
 	// default. It can be removed once all networks have this value set in their storage.
 	SystemConfigStartBlock uint64 `json:"systemConfigStartBlock"`
+
+	// SettlementChainID is written into the ChainConfig predeploy and the rollup config.
+	SettlementChainID uint64 `json:"settlementChainId,omitempty"`
 }
 
 var _ ConfigChecker = (*L2CoreDeployConfig)(nil)
@@ -1033,7 +1076,7 @@ type DeployConfig struct {
 	// The L2 genesis timestamp does not affect the initial L2 account state:
 	// the storage of the L1Block contract at genesis is zeroed, since the adoption of
 	// the L2-genesis allocs-generation through solidity script.
-	L1StartingBlockTag *MarshalableRPCBlockNumberOrHash `json:"l1StartingBlockTag" evm:"-"`
+	L1StartingBlockTag *MarshalableRPCBlockNumberOrHash `json:"l1StartingBlockTag"`
 
 	// L1 contracts configuration.
 	// The deployer of the contracts chooses which sub-systems to deploy.
@@ -1045,7 +1088,7 @@ type DeployConfig struct {
 	L1DependenciesConfig
 
 	// Legacy, ignored, here for strict-JSON decoding to be accepted.
-	LegacyDeployConfig `evm:"-"`
+	LegacyDeployConfig
 }
 
 // Copy will deeply copy the DeployConfig. This does a JSON roundtrip to copy
@@ -1177,6 +1220,7 @@ func (d *DeployConfig) RollupConfig(l1StartBlock *eth.BlockRef, l2GenesisBlockHa
 		KeepKarstUpgradeGas:    d.KeepKarstUpgradeGas,
 		AltDAConfig:            altDA,
 		ChainOpConfig:          chainOpConfig,
+		SettlementChainID:      d.SettlementChainID,
 	}, nil
 }
 
@@ -1252,23 +1296,23 @@ type L1Deployments struct {
 func CreateL1DeploymentsFromContracts(contracts *addresses.L1Contracts) *L1Deployments {
 	return &L1Deployments{
 		AddressManager:                    contracts.AddressManagerImpl,
-		DisputeGameFactory:                contracts.DisputeGameFactoryImpl,
+		DisputeGameFactory:                contracts.Implementations.DisputeGameFactoryImpl,
 		DisputeGameFactoryProxy:           contracts.DisputeGameFactoryProxy,
-		L1CrossDomainMessenger:            contracts.L1CrossDomainMessengerImpl,
+		L1CrossDomainMessenger:            contracts.Implementations.L1CrossDomainMessengerImpl,
 		L1CrossDomainMessengerProxy:       contracts.L1CrossDomainMessengerProxy,
-		L1ERC721Bridge:                    contracts.L1Erc721BridgeImpl,
+		L1ERC721Bridge:                    contracts.Implementations.L1Erc721BridgeImpl,
 		L1ERC721BridgeProxy:               contracts.L1Erc721BridgeProxy,
-		L1StandardBridge:                  contracts.L1StandardBridgeImpl,
+		L1StandardBridge:                  contracts.Implementations.L1StandardBridgeImpl,
 		L1StandardBridgeProxy:             contracts.L1StandardBridgeProxy,
 		L2OutputOracleProxy:               contracts.L2OutputOracleProxy,
-		OptimismMintableERC20Factory:      contracts.OptimismMintableErc20FactoryImpl,
+		OptimismMintableERC20Factory:      contracts.Implementations.OptimismMintableErc20FactoryImpl,
 		OptimismMintableERC20FactoryProxy: contracts.OptimismMintableErc20FactoryProxy,
-		OptimismPortal:                    contracts.OptimismPortalImpl,
+		OptimismPortal:                    contracts.Implementations.OptimismPortalImpl,
 		OptimismPortalProxy:               contracts.OptimismPortalProxy,
-		ETHLockbox:                        contracts.EthLockboxImpl,
+		ETHLockbox:                        contracts.Implementations.EthLockboxImpl,
 		ETHLockboxProxy:                   contracts.EthLockboxProxy,
 		ProxyAdmin:                        contracts.OpChainProxyAdminImpl,
-		SystemConfig:                      contracts.SystemConfigImpl,
+		SystemConfig:                      contracts.Implementations.SystemConfigImpl,
 		SystemConfigProxy:                 contracts.SystemConfigProxy,
 		DataAvailabilityChallenge:         contracts.AltDAChallengeImpl,
 		DataAvailabilityChallengeProxy:    contracts.AltDAChallengeProxy,

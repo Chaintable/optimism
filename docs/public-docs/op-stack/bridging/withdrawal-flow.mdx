@@ -5,7 +5,7 @@ diataxis: explanation
 ---
 
 <Info>
-  **Learn the OP Stack — stop 9 of 13.**
+  **Learn the OP Stack — stop 10 of 14.**
   You know how transactions enter L2 from L1. This page adds the return
   direction: the initiate, prove, and finalize steps a withdrawal takes
   back to L1. When you're done, continue to
@@ -19,6 +19,32 @@ Withdrawals require the user to submit three transactions:
 1.  **Withdrawal initiating transaction**, which the user submits on L2.
 2.  **Withdrawal proving transaction**, which the user submits on L1 to prove that the withdrawal is legitimate (based on a Merkle-Patricia trie root that commits to the state of the `L2ToL1MessagePasser`'s storage on L2)
 3.  **Withdrawal finalizing transaction**, which the user submits on L1 after the fault challenge period has passed, to actually run the transaction on L1.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant L2 as L2 (L2ToL1MessagePasser)
+    participant Prop as op-proposer
+    participant DGF as L1 (DisputeGameFactory)
+    participant Portal as L1 (OptimismPortal)
+
+    User->>L2: 1. Initiate withdrawal
+    Note over L2: Message recorded in the<br/>message passer's storage
+    Prop->>DGF: Output root proposed,<br/>dispute game created
+    User->>Portal: 2. Prove withdrawal<br/>against that output root
+    Note over Portal: Fault challenge period<br/>game must resolve in the<br/>proposal's favor
+    User->>Portal: 3. Finalize withdrawal
+    Note over Portal: Transaction runs on L1
+```
+
+The three transactions are separated by waiting, not by work. Step 2 cannot
+happen until a proposal covering the withdrawal's block reaches L1. Step 3 then
+waits on three independent conditions, not one: the proof must post-date the
+game's creation, the proof must itself have aged past the proof maturity delay
+measured from your own proving transaction, and the game must have resolved in
+the proposal's favor and cleared the dispute game finality delay. Proving late
+against an already-resolved game does not let you finalize immediately; the
+proof maturity delay still runs from your prove transaction.
 
 You can read the full [withdrawal specifications here](https://specs.optimism.io/protocol/withdrawals.html?utm_source=op-docs&utm_medium=docs).
 
@@ -71,6 +97,18 @@ Once an output root that includes the `MessagePassed` event is published to L1, 
 [`OptimismPortal.proveWithdrawalTransaction()`](https://github.com/ethereum-optimism/optimism/blob/develop/packages/contracts-bedrock/src/L1/OptimismPortal2.sol#L375) runs a few sanity checks. Then it verifies that in `L2ToL1MessagePasser.sentMessages` on L2 the hash for the withdrawal is turned on, using a Merkle proof against the output root claimed by a fault dispute game. If everything checks out, it writes the dispute game and the timestamp of the proof in `provenWithdrawals` and emits an event. A withdrawal can be proven more than once (for example, against a different dispute game if the original game turns out to be invalid), and re-proving resets the proof timer.
 
 The next step is to wait the fault challenge period (7 days on mainnet, shorter on test networks), to ensure that the L2 output root used in the proof is legitimate, and that the proof itself is legitimate and not a hack.
+
+### Deleting a proof against an invalid game
+
+`deleteProvenWithdrawal` is available on chains running `op-contracts/v9.0.0` or later, the release that [Upgrade 21](/notices/archive/upgrade-21) ships.
+
+A proof can never be finalized if its dispute game resolved in favor of the challenger, or if the game is blacklisted in the `AnchorStateRegistry`.
+Anyone can remove such a proof by calling [`OptimismPortal.deleteProvenWithdrawal(bytes32 withdrawalHash, address proofSubmitter)`](https://github.com/ethereum-optimism/optimism/blob/develop/packages/contracts-bedrock/src/L1/OptimismPortal2.sol#L864), which deletes the entry in `provenWithdrawals` and emits a `WithdrawalProofDeleted(withdrawalHash, proofSubmitter)` event.
+The call reverts if no such proof exists, or unless its dispute game resolved in favor of the challenger or is blacklisted.
+
+Deleting a proof does not affect the withdrawal itself.
+The withdrawal can still be proven again against a valid dispute game and then finalized.
+If you index proofs from `WithdrawalProven` and `WithdrawalProvenExtension1` events, also handle `WithdrawalProofDeleted` so you don't report a deleted proof as pending.
 
 ## Withdrawal finalizing transaction
 

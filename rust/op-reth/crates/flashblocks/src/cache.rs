@@ -7,17 +7,14 @@ use crate::{
     FlashBlock, FlashBlockCompleteSequence, PendingFlashBlock,
     pending_state::PendingBlockState,
     sequence::{FlashBlockPendingSequence, SequenceExecutionOutcome},
-    validation::{
-        CanonicalBlockFingerprint, CanonicalBlockReconciler, ReconciliationStrategy, ReorgDetector,
-        TrackedBlockFingerprint,
-    },
     worker::BuildArgs,
 };
 use alloy_eips::eip2718::WithEncoded;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::PayloadId;
+use op_alloy_consensus::POST_EXEC_TX_TYPE_ID;
 use reth_primitives_traits::{
-    NodePrimitives, Recovered, SignedTransaction, transaction::TxHashRef,
+    AlloyBlockHeader, NodePrimitives, Recovered, SignedTransaction, SignerRecoverable,
 };
 use reth_revm::cached::CachedReads;
 use ringbuffer::{AllocRingBuffer, RingBuffer};
@@ -120,13 +117,56 @@ impl<I, N: NodePrimitives> std::ops::Deref for BuildCandidate<I, N> {
     }
 }
 
+/// Transactions recovered from one accepted flashblock.
+#[derive(Debug)]
+struct RecoveredFlashblock<T> {
+    transactions: Vec<WithEncoded<Recovered<T>>>,
+    /// The in-progress block's 0x7D as of this flashblock, recovered from `diff.post_exec_tx`.
+    post_exec_tx: Option<WithEncoded<Recovered<T>>>,
+}
+
+impl<T: SignedTransaction> RecoveredFlashblock<T> {
+    fn recover(flashblock: &FlashBlock) -> eyre::Result<Self> {
+        let transactions = flashblock.recover_transactions().collect::<Result<Vec<_>, _>>()?;
+        let post_exec_tx = flashblock
+            .diff
+            .post_exec_tx
+            .as_ref()
+            .map(|encoded| {
+                // The builder executes this as the block's final transaction, so it must be a
+                // 0x7D and nothing else.
+                if encoded.first() != Some(&POST_EXEC_TX_TYPE_ID) {
+                    eyre::bail!("diff.post_exec_tx is not a post-exec transaction");
+                }
+                let tx = SignerRecoverable::try_into_recovered(T::decode_2718_exact(encoded)?)?;
+                Ok(tx.into_encoded_with(encoded.clone()))
+            })
+            .transpose()?;
+        Ok(Self { transactions, post_exec_tx })
+    }
+}
+
+/// Returns the block transactions of a sequence's recovered flashblocks, in block order.
+///
+/// Each flashblock's `diff` restates the in-progress block's 0x7D, superseding earlier values, so
+/// only the latest flashblock's one trails the streamed transactions.
+fn block_transactions<T>(
+    recovered_by_index: &BTreeMap<u64, RecoveredFlashblock<T>>,
+) -> impl Iterator<Item = &WithEncoded<Recovered<T>>> {
+    let post_exec_tx = recovered_by_index
+        .values()
+        .next_back()
+        .and_then(|recovered| recovered.post_exec_tx.as_ref());
+    recovered_by_index.values().flat_map(|recovered| &recovered.transactions).chain(post_exec_tx)
+}
+
 /// In-progress pending sequence state.
 ///
 /// Keeps accepted flashblocks and recovered transactions in lockstep by index.
 #[derive(Debug)]
 struct PendingSequence<T: SignedTransaction> {
     sequence: FlashBlockPendingSequence,
-    recovered_transactions_by_index: BTreeMap<u64, Vec<WithEncoded<Recovered<T>>>>,
+    recovered_transactions_by_index: BTreeMap<u64, RecoveredFlashblock<T>>,
     revision: u64,
     applied_revision: Option<u64>,
 }
@@ -178,7 +218,7 @@ impl<T: SignedTransaction> PendingSequence<T> {
         }
 
         // Only recover transactions once we've validated that this flashblock is accepted.
-        let recovered_txs = flashblock.recover_transactions().collect::<Result<Vec<_>, _>>()?;
+        let recovered_txs = RecoveredFlashblock::recover(&flashblock)?;
         let flashblock_index = flashblock.index;
 
         // Index 0 starts a fresh pending block, so clear any stale in-progress data.
@@ -199,22 +239,15 @@ impl<T: SignedTransaction> PendingSequence<T> {
         let recovered_by_index = std::mem::take(&mut self.recovered_transactions_by_index);
 
         match finalized {
-            Ok(completed) => Ok((completed, recovered_by_index.into_values().flatten().collect())),
+            Ok(completed) => {
+                Ok((completed, block_transactions(&recovered_by_index).cloned().collect()))
+            }
             Err(err) => Err(err),
         }
     }
 
     fn transactions(&self) -> Vec<WithEncoded<Recovered<T>>> {
-        self.recovered_transactions_by_index.values().flatten().cloned().collect()
-    }
-
-    fn tx_hashes(&self) -> Vec<B256> {
-        self.recovered_transactions_by_index.values().flatten().map(|tx| *tx.tx_hash()).collect()
-    }
-
-    #[cfg(test)]
-    fn transaction_count(&self) -> usize {
-        self.recovered_transactions_by_index.values().map(Vec::len).sum()
+        block_transactions(&self.recovered_transactions_by_index).cloned().collect()
     }
 }
 
@@ -234,8 +267,6 @@ pub(crate) struct SequenceManager<T: SignedTransaction> {
     completed_cache: AllocRingBuffer<(FlashBlockCompleteSequence, Vec<WithEncoded<Recovered<T>>>)>,
     /// Cached sequence identities that already had a build completion applied.
     applied_cached_sequences: HashSet<SequenceId>,
-    /// Cached minimum block number currently present in `completed_cache`.
-    cached_min_block_number: Option<u64>,
     /// Broadcast channel for completed sequences
     block_broadcaster: broadcast::Sender<FlashBlockCompleteSequence>,
     /// Whether to compute state roots when building blocks
@@ -250,7 +281,6 @@ impl<T: SignedTransaction> SequenceManager<T> {
             pending: PendingSequence::new(),
             completed_cache: AllocRingBuffer::new(CACHE_SIZE),
             applied_cached_sequences: HashSet::new(),
-            cached_min_block_number: None,
             block_broadcaster,
             compute_state_root,
         }
@@ -307,19 +337,13 @@ impl<T: SignedTransaction> SequenceManager<T> {
         Ok(())
     }
 
-    /// Pushes a completed sequence into the cache and maintains cached min block-number metadata.
+    /// Pushes a completed sequence into the cache.
     fn push_completed_sequence(
         &mut self,
         completed: FlashBlockCompleteSequence,
         txs: Vec<WithEncoded<Recovered<T>>>,
     ) {
-        let block_number = completed.block_number();
         let completed_sequence_id = SequenceId::from_complete(&completed);
-        let evicted_block_number = if self.completed_cache.is_full() {
-            self.completed_cache.front().map(|(seq, _)| seq.block_number())
-        } else {
-            None
-        };
         let evicted_sequence_id = if self.completed_cache.is_full() {
             self.completed_cache.front().map(|(seq, _)| SequenceId::from_complete(seq))
         } else {
@@ -333,20 +357,6 @@ impl<T: SignedTransaction> SequenceManager<T> {
         self.applied_cached_sequences.remove(&completed_sequence_id);
 
         self.completed_cache.enqueue((completed, txs));
-
-        self.cached_min_block_number = match self.cached_min_block_number {
-            None => Some(block_number),
-            Some(current_min) if block_number < current_min => Some(block_number),
-            Some(current_min) if Some(current_min) == evicted_block_number => {
-                self.recompute_cache_min_block_number()
-            }
-            Some(current_min) => Some(current_min),
-        };
-    }
-
-    /// Recomputes the minimum block number in `completed_cache`.
-    fn recompute_cache_min_block_number(&self) -> Option<u64> {
-        self.completed_cache.iter().map(|(seq, _)| seq.block_number()).min()
     }
 
     /// Returns the newest cached sequence that matches `parent_hash` and still needs execution.
@@ -388,6 +398,7 @@ impl<T: SignedTransaction> SequenceManager<T> {
     /// 3. Speculative: pending sequence with pending parent state (if provided)
     ///
     /// Returns None if nothing is buildable right now.
+    #[allow(clippy::question_mark)]
     pub(crate) fn next_buildable_args<N: NodePrimitives<SignedTx = T>>(
         &mut self,
         local_tip_hash: B256,
@@ -559,7 +570,14 @@ impl<T: SignedTransaction> SequenceManager<T> {
 
         // Extract execution outcome
         let execution_outcome = computed_block.computed_state_root().map(|state_root| {
-            SequenceExecutionOutcome { block_hash: computed_block.block().hash(), state_root }
+            let block = computed_block.block();
+            SequenceExecutionOutcome {
+                block_hash: block.hash(),
+                state_root,
+                receipts_root: block.header().receipts_root(),
+                logs_bloom: block.header().logs_bloom(),
+                gas_used: block.header().gas_used(),
+            }
         });
 
         let outcome = self.apply_build_outcome(ticket, execution_outcome, cached_reads);
@@ -690,193 +708,17 @@ impl<T: SignedTransaction> SequenceManager<T> {
             }
         }
     }
-
-    /// Returns the earliest block number in the pending or cached sequences.
-    pub(crate) fn earliest_block_number(&self) -> Option<u64> {
-        match (self.pending.sequence.block_number(), self.cached_min_block_number) {
-            (Some(pending_block), Some(cache_min)) => Some(cache_min.min(pending_block)),
-            (Some(pending_block), None) => Some(pending_block),
-            (None, Some(cache_min)) => Some(cache_min),
-            (None, None) => None,
-        }
-    }
-
-    /// Returns the latest block number in the pending or cached sequences.
-    pub(crate) fn latest_block_number(&self) -> Option<u64> {
-        // Pending is always the latest if it exists
-        if let Some(pending_block) = self.pending.sequence.block_number() {
-            return Some(pending_block);
-        }
-
-        // Fall back to cache
-        self.completed_cache.iter().map(|(seq, _)| seq.block_number()).max()
-    }
-
-    /// Returns the tracked block fingerprint for the given block number from pending or cached
-    /// sequences, if available.
-    fn tracked_fingerprint_for_block(&self, block_number: u64) -> Option<TrackedBlockFingerprint> {
-        // Check pending sequence
-        if self.pending.sequence.block_number() == Some(block_number) {
-            let base = self.pending.sequence.payload_base()?;
-            let last_flashblock = self.pending.sequence.last_flashblock()?;
-            let tx_hashes = self.pending.tx_hashes();
-            return Some(TrackedBlockFingerprint {
-                block_number,
-                block_hash: last_flashblock.diff.block_hash,
-                parent_hash: base.parent_hash,
-                tx_hashes,
-            });
-        }
-
-        // Check cached sequences (newest first). Multiple payload variants for the same block
-        // number can coexist in cache; reorg checks must use the newest tracked variant.
-        for (seq, txs) in self.completed_cache.iter().rev() {
-            if seq.block_number() == block_number {
-                let tx_hashes = txs.iter().map(|tx| *tx.tx_hash()).collect();
-                return Some(TrackedBlockFingerprint {
-                    block_number,
-                    block_hash: seq.last().diff.block_hash,
-                    parent_hash: seq.payload_base().parent_hash,
-                    tx_hashes,
-                });
-            }
-        }
-
-        None
-    }
-
-    /// Processes a canonical block and reconciles pending state.
-    ///
-    /// This method determines how to handle the pending flashblock state when a new
-    /// canonical block arrives. It uses the [`CanonicalBlockReconciler`] to decide
-    /// the appropriate strategy based on:
-    /// - Whether canonical has caught up to pending
-    /// - Whether a reorg was detected (transaction mismatch)
-    /// - Whether pending is too far ahead of canonical
-    ///
-    /// Returns the reconciliation strategy that was applied.
-    pub(crate) fn process_canonical_block(
-        &mut self,
-        canonical: CanonicalBlockFingerprint,
-        max_depth: u64,
-    ) -> ReconciliationStrategy {
-        let canonical_block_number = canonical.block_number;
-        let earliest = self.earliest_block_number();
-        let latest = self.latest_block_number();
-
-        // Only run reorg detection if we actually track the canonical block number.
-        let reorg_detected = self
-            .tracked_fingerprint_for_block(canonical_block_number)
-            .map(|tracked| ReorgDetector::detect(&tracked, &canonical).is_reorg())
-            .unwrap_or(false);
-
-        // Determine reconciliation strategy
-        let strategy = CanonicalBlockReconciler::reconcile(
-            earliest,
-            latest,
-            canonical_block_number,
-            max_depth,
-            reorg_detected,
-        );
-
-        match &strategy {
-            ReconciliationStrategy::CatchUp => {
-                trace!(
-                    target: "flashblocks",
-                    ?latest,
-                    canonical_block_number,
-                    "Canonical caught up - clearing pending state"
-                );
-                self.clear_all();
-            }
-            ReconciliationStrategy::HandleReorg => {
-                warn!(
-                    target: "flashblocks",
-                    canonical_block_number,
-                    canonical_tx_count = canonical.tx_hashes.len(),
-                    canonical_parent_hash = ?canonical.parent_hash,
-                    canonical_block_hash = ?canonical.block_hash,
-                    "Reorg detected - clearing pending state"
-                );
-                self.clear_all();
-            }
-            ReconciliationStrategy::DepthLimitExceeded { depth, max_depth } => {
-                trace!(
-                    target: "flashblocks",
-                    depth,
-                    max_depth,
-                    "Depth limit exceeded - clearing pending state"
-                );
-                self.clear_all();
-            }
-            ReconciliationStrategy::Continue => {
-                trace!(
-                    target: "flashblocks",
-                    ?earliest,
-                    ?latest,
-                    canonical_block_number,
-                    "Canonical behind pending - continuing"
-                );
-            }
-            ReconciliationStrategy::NoPendingState => {
-                trace!(
-                    target: "flashblocks",
-                    canonical_block_number,
-                    "No pending state to reconcile"
-                );
-            }
-        }
-
-        strategy
-    }
-
-    /// Clears all pending and cached state.
-    fn clear_all(&mut self) {
-        self.pending.clear();
-        self.completed_cache.clear();
-        self.applied_cached_sequences.clear();
-        self.cached_min_block_number = None;
-    }
-
-    #[cfg(test)]
-    fn pending_transaction_count(&self) -> usize {
-        self.pending.transaction_count()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        test_utils::TestFlashBlockFactory,
-        validation::{CanonicalBlockFingerprint, ReconciliationStrategy},
-    };
-    use alloy_primitives::B256;
+    use crate::test_utils::TestFlashBlockFactory;
+    use alloy_eips::eip2718::Encodable2718;
+    use alloy_primitives::{B256, Bytes};
     use alloy_rpc_types_engine::PayloadId;
-    use op_alloy_consensus::OpTxEnvelope;
+    use op_alloy_consensus::{OpTxEnvelope, SDMGasEntry, build_post_exec_tx};
     use reth_optimism_primitives::OpPrimitives;
-
-    fn canonical_for(
-        manager: &SequenceManager<OpTxEnvelope>,
-        block_number: u64,
-        tx_hashes: Vec<B256>,
-    ) -> CanonicalBlockFingerprint {
-        if let Some(tracked) = manager.tracked_fingerprint_for_block(block_number) {
-            CanonicalBlockFingerprint {
-                block_number,
-                block_hash: tracked.block_hash,
-                parent_hash: tracked.parent_hash,
-                tx_hashes,
-            }
-        } else {
-            CanonicalBlockFingerprint {
-                block_number,
-                block_hash: B256::repeat_byte(0xFE),
-                parent_hash: B256::repeat_byte(0xFD),
-                tx_hashes,
-            }
-        }
-    }
 
     #[test]
     fn test_sequence_manager_new() {
@@ -1080,6 +922,7 @@ mod tests {
             Some(SequenceExecutionOutcome {
                 block_hash: B256::repeat_byte(0x33),
                 state_root: B256::repeat_byte(0x44),
+                ..Default::default()
             }),
             CachedReads::default(),
         );
@@ -1192,6 +1035,7 @@ mod tests {
             Some(SequenceExecutionOutcome {
                 block_hash: fb11_0.base.as_ref().unwrap().parent_hash,
                 state_root: B256::repeat_byte(0xAA),
+                ..Default::default()
             }),
             CachedReads::default(),
         );
@@ -1213,7 +1057,7 @@ mod tests {
         };
 
         let before_canonical_10 = manager
-            .next_buildable_args(canonical_9_hash, 1_000_000, Some(pending_state_10.clone()))
+            .next_buildable_args(canonical_9_hash, 1_000_000, Some(pending_state_10))
             .expect("block 11/index0 should be buildable speculatively before canonical block 10");
         assert_eq!(before_canonical_10.base.block_number, 11);
         assert!(before_canonical_10.pending_parent.is_some());
@@ -1221,17 +1065,6 @@ mod tests {
             before_canonical_10.pending_parent.as_ref().unwrap().canonical_anchor_hash,
             canonical_9_hash
         );
-
-        // Canonical block 10 arrives later: strategy must be Continue (do not clear pending state).
-        let strategy = manager.process_canonical_block(canonical_for(&manager, 10, vec![]), 64);
-        assert_eq!(strategy, ReconciliationStrategy::Continue);
-
-        // Block 11/index0 must remain buildable after delayed canonical block 10.
-        let after_canonical_10 = manager
-            .next_buildable_args(canonical_9_hash, 1_000_000, Some(pending_state_10))
-            .expect("block 11/index0 should remain buildable after delayed canonical block 10");
-        assert_eq!(after_canonical_10.base.block_number, 11);
-        assert!(after_canonical_10.pending_parent.is_some());
     }
 
     #[test]
@@ -1280,61 +1113,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reorg_detection_uses_newest_cached_variant_for_block_number() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        let shared_parent = B256::repeat_byte(0x66);
-        let payload_a = PayloadId::new([0x1A; 8]);
-        let payload_b = PayloadId::new([0x1B; 8]);
-
-        // Sequence A for block 100 (cached first).
-        let fb_a0 = factory
-            .flashblock_at(0)
-            .block_number(100)
-            .parent_hash(shared_parent)
-            .payload_id(payload_a)
-            .block_hash(B256::repeat_byte(0xA1))
-            .build();
-        manager.insert_flashblock(fb_a0).unwrap();
-
-        // Sequence B for the same block number/parent (cached second = newest).
-        let fb_b0 = factory
-            .flashblock_at(0)
-            .block_number(100)
-            .parent_hash(shared_parent)
-            .payload_id(payload_b)
-            .block_hash(B256::repeat_byte(0xB1))
-            .build();
-        manager.insert_flashblock(fb_b0.clone()).unwrap();
-
-        // Finalize/cache B and start pending block 101.
-        let fb_next = factory.flashblock_for_next_block(&fb_b0).build();
-        manager.insert_flashblock(fb_next).unwrap();
-
-        let tracked = manager
-            .tracked_fingerprint_for_block(100)
-            .expect("tracked fingerprint for block 100 should exist");
-        assert_eq!(
-            tracked.block_hash, fb_b0.diff.block_hash,
-            "reorg detection must use newest cached variant for a shared block number"
-        );
-
-        // Canonical matches newest variant B; this must not be treated as reorg.
-        let canonical = CanonicalBlockFingerprint {
-            block_number: 100,
-            block_hash: fb_b0.diff.block_hash,
-            parent_hash: shared_parent,
-            tx_hashes: tracked.tx_hashes,
-        };
-
-        let strategy = manager.process_canonical_block(canonical, 64);
-        assert_eq!(strategy, ReconciliationStrategy::Continue);
-        assert_eq!(manager.pending().block_number(), Some(101));
-        assert!(!manager.completed_cache.is_empty());
-    }
-
-    #[test]
     fn test_on_build_complete_ignores_unknown_sequence_id() {
         let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
         let factory = TestFlashBlockFactory::new();
@@ -1372,6 +1150,7 @@ mod tests {
             Some(SequenceExecutionOutcome {
                 block_hash: B256::repeat_byte(0x11),
                 state_root: B256::repeat_byte(0x22),
+                ..Default::default()
             }),
             reth_revm::cached::CachedReads::default(),
         );
@@ -1422,6 +1201,7 @@ mod tests {
             Some(SequenceExecutionOutcome {
                 block_hash: B256::repeat_byte(0x31),
                 state_root: B256::repeat_byte(0x32),
+                ..Default::default()
             }),
             reth_revm::cached::CachedReads::default(),
         );
@@ -1442,6 +1222,7 @@ mod tests {
             Some(SequenceExecutionOutcome {
                 block_hash: B256::repeat_byte(0x41),
                 state_root: B256::repeat_byte(0x42),
+                ..Default::default()
             }),
             reth_revm::cached::CachedReads::default(),
         );
@@ -1583,145 +1364,6 @@ mod tests {
         assert!(args.is_none());
     }
 
-    // ==================== Canonical Block Reconciliation Tests ====================
-
-    #[test]
-    fn test_process_canonical_block_no_pending_state() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-
-        // No pending state, should return NoPendingState
-        let canonical = canonical_for(&manager, 100, vec![]);
-        let strategy = manager.process_canonical_block(canonical, 10);
-        assert_eq!(strategy, ReconciliationStrategy::NoPendingState);
-    }
-
-    #[test]
-    fn test_process_canonical_block_catchup() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Insert a flashblock sequence for block 100
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0).unwrap();
-
-        assert_eq!(manager.pending().block_number(), Some(100));
-
-        // Canonical catches up to block 100
-        let canonical = canonical_for(&manager, 100, vec![]);
-        let strategy = manager.process_canonical_block(canonical, 10);
-        assert_eq!(strategy, ReconciliationStrategy::CatchUp);
-
-        // Pending state should be cleared
-        assert!(manager.pending().block_number().is_none());
-    }
-
-    #[test]
-    fn test_process_canonical_block_continue() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Insert flashblocks for block 100-102
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1.clone()).unwrap();
-
-        let fb2 = factory.flashblock_for_next_block(&fb1).build();
-        manager.insert_flashblock(fb2).unwrap();
-
-        // Canonical at 99 (behind pending)
-        let canonical = canonical_for(&manager, 99, vec![]);
-        let strategy = manager.process_canonical_block(canonical, 10);
-        assert_eq!(strategy, ReconciliationStrategy::Continue);
-
-        // Pending state should still exist
-        assert!(manager.pending().block_number().is_some());
-    }
-
-    #[test]
-    fn test_process_canonical_block_depth_limit_exceeded() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Insert flashblocks for block 100-102
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1.clone()).unwrap();
-
-        let fb2 = factory.flashblock_for_next_block(&fb1).build();
-        manager.insert_flashblock(fb2).unwrap();
-
-        // At this point: earliest=100, latest=102
-        // Canonical at 105 with max_depth of 2 (depth = 105 - 100 = 5, which exceeds 2)
-        // But wait - if canonical >= latest, it's CatchUp. So canonical must be < latest (102).
-        // Let's use canonical=101, which is < 102 but depth = 101 - 100 = 1 > 0
-        let canonical = canonical_for(&manager, 101, vec![]);
-        let strategy = manager.process_canonical_block(canonical, 0);
-        assert!(matches!(strategy, ReconciliationStrategy::DepthLimitExceeded { .. }));
-
-        // Pending state should be cleared
-        assert!(manager.pending().block_number().is_none());
-    }
-
-    #[test]
-    fn test_earliest_and_latest_block_numbers() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Initially no blocks
-        assert!(manager.earliest_block_number().is_none());
-        assert!(manager.latest_block_number().is_none());
-
-        // Insert first flashblock (block 100)
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        assert_eq!(manager.earliest_block_number(), Some(100));
-        assert_eq!(manager.latest_block_number(), Some(100));
-
-        // Insert next block (block 101) - this caches block 100
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1.clone()).unwrap();
-
-        assert_eq!(manager.earliest_block_number(), Some(100));
-        assert_eq!(manager.latest_block_number(), Some(101));
-
-        // Insert another block (block 102)
-        let fb2 = factory.flashblock_for_next_block(&fb1).build();
-        manager.insert_flashblock(fb2).unwrap();
-
-        assert_eq!(manager.earliest_block_number(), Some(100));
-        assert_eq!(manager.latest_block_number(), Some(102));
-    }
-
-    #[test]
-    fn test_earliest_block_number_tracks_cache_rollover() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1.clone()).unwrap();
-
-        let fb2 = factory.flashblock_for_next_block(&fb1).build();
-        manager.insert_flashblock(fb2.clone()).unwrap();
-
-        let fb3 = factory.flashblock_for_next_block(&fb2).build();
-        manager.insert_flashblock(fb3.clone()).unwrap();
-
-        let fb4 = factory.flashblock_for_next_block(&fb3).build();
-        manager.insert_flashblock(fb4).unwrap();
-
-        // Cache size is 3, so block 100 should have been evicted.
-        assert_eq!(manager.earliest_block_number(), Some(101));
-        assert_eq!(manager.latest_block_number(), Some(104));
-    }
-
     // ==================== Speculative Building Tests ====================
 
     #[test]
@@ -1848,318 +1490,67 @@ mod tests {
         assert!(build_args.pending_parent.is_none());
     }
 
-    // ==================== Reconciliation Cache Clearing Tests ====================
-
-    #[test]
-    fn test_catchup_clears_all_cached_sequences() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Build up cached sequences for blocks 100, 101, 102
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1.clone()).unwrap();
-
-        let fb2 = factory.flashblock_for_next_block(&fb1).build();
-        manager.insert_flashblock(fb2).unwrap();
-
-        // Verify we have cached sequences
-        assert_eq!(manager.completed_cache.len(), 2);
-        assert!(manager.pending().block_number().is_some());
-
-        // Canonical catches up to 102 - should clear everything
-        let canonical = canonical_for(&manager, 102, vec![]);
-        let strategy = manager.process_canonical_block(canonical, 10);
-        assert_eq!(strategy, ReconciliationStrategy::CatchUp);
-
-        // Verify all state is cleared
-        assert!(manager.pending().block_number().is_none());
-        assert_eq!(manager.completed_cache.len(), 0);
+    fn encoded_post_exec_tx(block_number: u64, gas_refund: u64) -> Bytes {
+        build_post_exec_tx(block_number, vec![SDMGasEntry { index: 0, gas_refund }])
+            .encoded_2718()
+            .into()
     }
 
+    fn encoded<T: SignedTransaction>(transactions: &[WithEncoded<Recovered<T>>]) -> Vec<Bytes> {
+        transactions.iter().map(|tx| tx.encoded_bytes().clone()).collect()
+    }
+
+    /// Each subblock restates the in-progress block's 0x7D in `diff`, superseding earlier ones, so
+    /// only the latest flashblock's value trails the transactions of both pending and cached
+    /// sequences. Earlier provisional values never reach the builder.
     #[test]
-    fn test_reorg_clears_all_cached_sequences() {
+    fn test_build_transactions_end_with_latest_post_exec_tx() {
         let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
         let factory = TestFlashBlockFactory::new();
 
-        // Build pending sequence for block 100
-        let fb0 = factory.flashblock_at(0).build();
+        let fb0 = factory.flashblock_at(0).post_exec_tx(encoded_post_exec_tx(100, 1)).build();
+        let parent_hash = fb0.base.as_ref().unwrap().parent_hash;
+        let latest = encoded_post_exec_tx(100, 2);
+        let fb1 = factory.flashblock_after(&fb0).post_exec_tx(latest.clone()).build();
         manager.insert_flashblock(fb0.clone()).unwrap();
-
-        // Add another sequence
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
         manager.insert_flashblock(fb1).unwrap();
 
-        // Verify we have state
-        assert!(manager.pending().block_number().is_some());
-        assert!(!manager.completed_cache.is_empty());
+        let args =
+            manager.next_buildable_args::<OpPrimitives>(parent_hash, 1_000_000, None).unwrap();
+        assert_eq!(encoded(&args.transactions), vec![latest.clone()]);
 
-        // Simulate reorg at block 100: canonical has different tx than our cached
-        // We need to insert a tx in the sequence to make reorg detection work
-        // The reorg detection compares our pending transactions vs canonical
-        // Since we have no pending transactions (TestFlashBlockFactory creates empty tx lists),
-        // we need to use a different approach - process with tx hashes that don't match empty
-
-        // Actually, let's verify the state clearing on HandleReorg by checking
-        // that any non-empty canonical_tx_hashes when we have state triggers reorg
-        let canonical_tx_hashes = vec![B256::repeat_byte(0xAA)];
-        let canonical = canonical_for(&manager, 100, canonical_tx_hashes);
-        let strategy = manager.process_canonical_block(canonical, 10);
-
-        // Should detect reorg (canonical has txs, we have none for that block)
-        assert_eq!(strategy, ReconciliationStrategy::HandleReorg);
-
-        // Verify all state is cleared
-        assert!(manager.pending().block_number().is_none());
-        assert_eq!(manager.completed_cache.len(), 0);
+        manager.insert_flashblock(factory.flashblock_for_next_block(&fb0).build()).unwrap();
+        let (_, cached_txs) = manager.completed_cache.get(0).unwrap();
+        assert_eq!(encoded(cached_txs), vec![latest]);
     }
 
+    /// Absence is not sticky in either direction: a latest diff without a 0x7D means the block has
+    /// none so far, even if an earlier subblock carried one.
     #[test]
-    fn test_depth_limit_exceeded_clears_all_state() {
+    fn test_build_transactions_omit_post_exec_tx_absent_from_latest_diff() {
         let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
         let factory = TestFlashBlockFactory::new();
 
-        // Build sequences for blocks 100-102
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1.clone()).unwrap();
-
-        let fb2 = factory.flashblock_for_next_block(&fb1).build();
-        manager.insert_flashblock(fb2).unwrap();
-
-        // Verify state exists
-        assert_eq!(manager.earliest_block_number(), Some(100));
-        assert_eq!(manager.latest_block_number(), Some(102));
-
-        // Canonical at 101 with max_depth of 0 (depth = 101 - 100 = 1 > 0)
-        // Since canonical < latest (102), this should trigger depth limit exceeded
-        let canonical = canonical_for(&manager, 101, vec![]);
-        let strategy = manager.process_canonical_block(canonical, 0);
-        assert!(matches!(strategy, ReconciliationStrategy::DepthLimitExceeded { .. }));
-
-        // Verify all state is cleared
-        assert!(manager.pending().block_number().is_none());
-        assert_eq!(manager.completed_cache.len(), 0);
-    }
-
-    #[test]
-    fn test_continue_preserves_all_state() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Build sequences for blocks 100-102
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1.clone()).unwrap();
-
-        let fb2 = factory.flashblock_for_next_block(&fb1).build();
-        manager.insert_flashblock(fb2).unwrap();
-
-        let cached_count = manager.completed_cache.len();
-
-        // Canonical at 99 (behind pending) with reasonable depth limit
-        let canonical = canonical_for(&manager, 99, vec![]);
-        let strategy = manager.process_canonical_block(canonical, 10);
-        assert_eq!(strategy, ReconciliationStrategy::Continue);
-
-        // Verify state is preserved
-        assert_eq!(manager.pending().block_number(), Some(102));
-        assert_eq!(manager.completed_cache.len(), cached_count);
-    }
-
-    #[test]
-    fn test_clear_all_removes_pending_and_cache() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Build up state
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1).unwrap();
-
-        // Verify state exists
-        assert!(manager.pending().block_number().is_some());
-        assert!(!manager.completed_cache.is_empty());
-        assert!(manager.pending_transaction_count() > 0 || manager.pending().count() > 0);
-
-        // Clear via catchup
-        let canonical = canonical_for(&manager, 101, vec![]);
-        manager.process_canonical_block(canonical, 10);
-
-        // Verify complete clearing
-        assert!(manager.pending().block_number().is_none());
-        assert_eq!(manager.pending().count(), 0);
-        assert!(manager.completed_cache.is_empty());
-        assert_eq!(manager.pending_transaction_count(), 0);
-    }
-
-    // ==================== Tracked Fingerprint Tests ====================
-
-    #[test]
-    fn test_tracked_fingerprint_returns_none_for_unknown_block() {
-        let manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-
-        // No flashblocks inserted, should return none
-        let fingerprint = manager.tracked_fingerprint_for_block(100);
-        assert!(fingerprint.is_none());
-    }
-
-    #[test]
-    fn test_no_false_reorg_for_untracked_block() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Build pending sequence for block 100
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        // Add another sequence for block 101
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1).unwrap();
-
-        // Verify we have state for blocks 100 (cached) and 101 (pending)
-        assert_eq!(manager.earliest_block_number(), Some(100));
-        assert_eq!(manager.latest_block_number(), Some(101));
-
-        // Process canonical block 99 (not tracked) with transactions
-        // This should NOT trigger reorg detection because we don't track block 99
-        let canonical_tx_hashes = vec![B256::repeat_byte(0xAA)];
-        let canonical = canonical_for(&manager, 99, canonical_tx_hashes);
-        let strategy = manager.process_canonical_block(canonical, 10);
-
-        // Should continue (not reorg) because block 99 is outside our tracked window
-        assert_eq!(strategy, ReconciliationStrategy::Continue);
-
-        // State should be preserved
-        assert_eq!(manager.pending().block_number(), Some(101));
-        assert!(!manager.completed_cache.is_empty());
-    }
-
-    #[test]
-    fn test_reorg_detected_for_tracked_block_with_different_txs() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Build pending sequence for block 100
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        // Add another sequence for block 101
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1).unwrap();
-
-        // Process canonical block 100 (which IS tracked) with different transactions
-        // Our tracked block 100 has empty tx list, canonical has non-empty
-        let canonical_tx_hashes = vec![B256::repeat_byte(0xAA)];
-        let canonical = canonical_for(&manager, 100, canonical_tx_hashes);
-        let strategy = manager.process_canonical_block(canonical, 10);
-
-        // Should detect reorg because we track block 100 and txs don't match
-        assert_eq!(strategy, ReconciliationStrategy::HandleReorg);
-
-        // State should be cleared
-        assert!(manager.pending().block_number().is_none());
-        assert!(manager.completed_cache.is_empty());
-    }
-
-    #[test]
-    fn test_reorg_detected_for_tracked_block_with_parent_hash_mismatch() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Build pending sequence for block 100 and cache it by starting block 101.
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1).unwrap();
-
-        let tracked = manager
-            .tracked_fingerprint_for_block(100)
-            .expect("tracked fingerprint for block 100 should exist");
-        let canonical = CanonicalBlockFingerprint {
-            block_number: 100,
-            block_hash: tracked.block_hash,
-            parent_hash: B256::repeat_byte(0xAA), // Different parent hash, identical txs.
-            tx_hashes: tracked.tx_hashes,
-        };
-
-        let strategy = manager.process_canonical_block(canonical, 10);
-        assert_eq!(strategy, ReconciliationStrategy::HandleReorg);
-        assert!(manager.pending().block_number().is_none());
-        assert!(manager.completed_cache.is_empty());
-    }
-
-    #[test]
-    fn test_reorg_detected_for_tracked_block_with_block_hash_mismatch() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Build pending sequence for block 100 and cache it by starting block 101.
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
-        manager.insert_flashblock(fb1).unwrap();
-
-        let tracked = manager
-            .tracked_fingerprint_for_block(100)
-            .expect("tracked fingerprint for block 100 should exist");
-        let canonical = CanonicalBlockFingerprint {
-            block_number: 100,
-            block_hash: B256::repeat_byte(0xBB), // Different block hash, identical parent+txs.
-            parent_hash: tracked.parent_hash,
-            tx_hashes: tracked.tx_hashes,
-        };
-
-        let strategy = manager.process_canonical_block(canonical, 10);
-        assert_eq!(strategy, ReconciliationStrategy::HandleReorg);
-        assert!(manager.pending().block_number().is_none());
-        assert!(manager.completed_cache.is_empty());
-    }
-
-    #[test]
-    fn test_tracked_fingerprint_for_pending_block() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Create flashblock without transactions (empty tx list is valid)
-        let fb0 = factory.flashblock_at(0).build();
+        let fb0 = factory.flashblock_at(0).post_exec_tx(encoded_post_exec_tx(100, 1)).build();
+        let parent_hash = fb0.base.as_ref().unwrap().parent_hash;
+        let fb1 = factory.flashblock_after(&fb0).build();
         manager.insert_flashblock(fb0).unwrap();
-
-        // Should find tracked fingerprint for block 100
-        let fingerprint = manager.tracked_fingerprint_for_block(100);
-        assert!(fingerprint.is_some());
-        assert!(fingerprint.unwrap().tx_hashes.is_empty()); // No transactions in this flashblock
-    }
-
-    #[test]
-    fn test_tracked_fingerprint_for_cached_block() {
-        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
-        let factory = TestFlashBlockFactory::new();
-
-        // Create first flashblock for block 100
-        let fb0 = factory.flashblock_at(0).build();
-        manager.insert_flashblock(fb0.clone()).unwrap();
-
-        // Create second flashblock for block 101 (caches block 100)
-        let fb1 = factory.flashblock_for_next_block(&fb0).build();
         manager.insert_flashblock(fb1).unwrap();
 
-        // Should find tracked fingerprint for cached block 100
-        let fingerprint = manager.tracked_fingerprint_for_block(100);
-        assert!(fingerprint.is_some());
-        assert!(fingerprint.as_ref().unwrap().tx_hashes.is_empty());
+        let args =
+            manager.next_buildable_args::<OpPrimitives>(parent_hash, 1_000_000, None).unwrap();
+        assert!(args.transactions.is_empty());
+    }
 
-        // Should find tracked fingerprint for pending block 101
-        let fingerprint = manager.tracked_fingerprint_for_block(101);
-        assert!(fingerprint.is_some());
-        assert!(fingerprint.as_ref().unwrap().tx_hashes.is_empty());
+    /// The builder executes `diff.post_exec_tx` as the block's final transaction, so anything
+    /// other than a 0x7D in that field is rejected rather than executed.
+    #[test]
+    fn test_insert_rejects_non_post_exec_tx_in_post_exec_field() {
+        let mut manager: SequenceManager<OpTxEnvelope> = SequenceManager::new(true);
+        let factory = TestFlashBlockFactory::new();
+        let deposit: Bytes = OpTxEnvelope::Deposit(Default::default()).encoded_2718().into();
+
+        let fb0 = factory.flashblock_at(0).post_exec_tx(deposit).build();
+        assert!(manager.insert_flashblock(fb0).is_err());
     }
 }

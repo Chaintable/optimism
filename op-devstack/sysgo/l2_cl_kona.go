@@ -6,9 +6,9 @@ import (
 
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/logpipe"
 	"github.com/ethereum-optimism/optimism/op-service/testutils/tcpproxy"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 type KonaNode struct {
@@ -95,7 +95,6 @@ func (k *KonaNode) Start() {
 }
 
 // Stop stops the kona node.
-// warning: no restarts supported yet, since the RPC port is not remembered.
 func (k *KonaNode) Stop() {
 	k.mu.Lock()
 	defer k.mu.Unlock()

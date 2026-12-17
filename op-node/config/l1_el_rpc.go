@@ -6,9 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ethereum/go-ethereum/log"
-
 	"github.com/ethereum-optimism/optimism/op-service/client"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/sources"
 )
@@ -78,6 +77,7 @@ func (cfg *L1EndpointConfig) Setup(ctx context.Context, log log.Logger, defaultC
 		client.WithHttpPollInterval(cfg.HttpPollInterval),
 		client.WithDialAttempts(10),
 		client.WithRPCRecorder(metrics.NewRecorder("l1")),
+		client.WithMaxResponseSize(client.MaxReceiptsResponseSize),
 	}
 	if cfg.RateLimit != 0 {
 		opts = append(opts, client.WithRateLimit(cfg.RateLimit, cfg.BatchSize))

@@ -31,8 +31,6 @@
 //! - **Versions** - Engine API version selection via [`EngineForkchoiceVersion`],
 //!   [`EngineNewPayloadVersion`], [`EngineGetPayloadVersion`]
 //! - **Attributes** - Payload attribute validation via [`AttributesMatch`]
-//! - **Kinds** - Engine client type identification via [`EngineKind`]
-//! - **Query** - Engine query interface via [`EngineQueries`]
 //! - **Metrics** - Optional Prometheus metrics collection via [`Metrics`]
 
 #[macro_use]
@@ -40,11 +38,11 @@ extern crate tracing;
 
 mod task_queue;
 pub use task_queue::{
-    BuildSealCoupling, BuildTask, BuildTaskError, ConsolidateInput, ConsolidateTask,
-    ConsolidateTaskError, Engine, EngineBuildError, EngineResetError, EngineTask, EngineTaskError,
-    EngineTaskErrorSeverity, EngineTaskErrors, EngineTaskExt, FinalizeBlockId, FinalizeTask,
-    FinalizeTaskError, InsertTask, InsertTaskError, SealTask, SealTaskError, SynchronizeTask,
-    SynchronizeTaskError,
+    BuildTask, BuildTaskError, CanonicalizeTask, CanonicalizeTaskError, ConsolidateInput,
+    ConsolidateTask, ConsolidateTaskError, Engine, EngineBuildError, EngineResetError, EngineTask,
+    EngineTaskError, EngineTaskErrorSeverity, EngineTaskErrors, ExecutableEngineTask,
+    FinalizeBlockId, FinalizeTask, FinalizeTaskError, InconsistentSafeHeadsError, InsertTask,
+    InsertTaskError, SealTask, SealTaskError, SourceSafeHeads, SynchronizeTaskError,
 };
 
 mod attributes;
@@ -54,22 +52,19 @@ mod block_sink;
 pub use block_sink::{ImportedBlockSink, NoopBlockSink};
 
 mod client;
-pub use client::{
-    EngineClient, EngineClientBuilder, EngineClientError, EngineRpcClient, HyperAuthClient,
-    OpEngineClient,
+pub use client::{EngineClient, EngineClientError, EngineQueryClient};
+
+mod request;
+pub use request::{
+    BuildRequest, CanonicalizeRequest, EngineActorRequest, EngineRequestError, EngineRequestResult,
+    ResetRequest, SealRequest,
 };
 
 mod versions;
 pub use versions::{EngineForkchoiceVersion, EngineGetPayloadVersion, EngineNewPayloadVersion};
 
 mod state;
-pub use state::{EngineState, EngineSyncState, EngineSyncStateUpdate};
-
-mod kinds;
-pub use kinds::EngineKind;
-
-mod query;
-pub use query::{EngineQueries, EngineQueriesError, EngineQuerySender};
+pub use state::{EngineState, EngineSyncState, EngineSyncStateUpdate, FinalityViolation};
 
 mod metrics;
 pub use metrics::Metrics;

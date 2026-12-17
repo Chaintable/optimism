@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 )
 
 type CleanupFunc func() error
@@ -15,7 +15,11 @@ func NewForked(lgr log.Logger, rpcURL string, anvilOpts ...AnvilOption) (*Anvil,
 		return nil, nil, fmt.Errorf("failed to start retry proxy: %w", err)
 	}
 
-	anvil, err := NewAnvil(lgr, append([]AnvilOption{WithForkURL(retryProxy.Endpoint()), WithBlockTime(3)}, anvilOpts...)...)
+	defaultOpts := []AnvilOption{
+		WithForkURL(retryProxy.Endpoint()),
+		WithBlockTime(3),
+	}
+	anvil, err := NewAnvil(lgr, append(defaultOpts, anvilOpts...)...)
 	if err != nil {
 		_ = retryProxy.Stop()
 		return nil, nil, fmt.Errorf("failed to create Anvil: %w", err)

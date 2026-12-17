@@ -49,7 +49,9 @@ ENV RUSTUP_HOME=/root/.rustup
 COPY mise.toml /app/mise.toml
 COPY rust/rust-toolchain.toml /app/rust/rust-toolchain.toml
 WORKDIR /app
-RUN mise trust && mise install rust go just jq
+# mise does not retry its GitHub release downloads, so loop (~2 min budget). Each attempt wipes the
+# failed tool's install and download dirs, and versions are pinned, so a retry cannot change the prestate.
+RUN mise trust && n=0 && until mise install rust go just jq; do n=$((n+1)); [ "$n" -ge 5 ] && exit 1; echo "mise install retry $n/5 in 30s" >&2; sleep 30; done
 
 # Rustup's cargo/rustc proxies go ahead of mise shims on PATH. Any
 # cargo call then resolves to the rustup proxy directly and respects
@@ -97,6 +99,10 @@ COPY --from=kona-custom-configs / /usr/local/kona-custom-configs
 ENV KONA_CUSTOM_CONFIGS=${KONA_CUSTOM_CONFIGS}
 
 # --- Layer 5: Build the kona-client ELFs ---
+# Its own stage so `build-kona-env` (`--target kona-build-env`, used by
+# lint-cannon and build-cannon-client) stops before this build. Those recipes
+# build in `docker run` and never read /app/elf.
+FROM kona-build-env AS kona-client-elfs
 # build-kona-client-elfs sets CARGO_BUILD_TARGET to the corrected target spec
 # from the source tree, overriding cannon-builder's baked-in spec. Every
 # variant is built in one cargo invocation so the shared dependency graph is
@@ -115,7 +121,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 #   Generate prestates                                          #
 ################################################################
 
-FROM kona-build-env AS prestate-build
+FROM kona-client-elfs AS prestate-build
 
 COPY --from=cannon-build /app/cannon/bin/cannon /app/cannon
 RUN cd /app/rust && just generate-kona-prestates /app/cannon /app/elf /app/out

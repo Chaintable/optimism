@@ -3,14 +3,13 @@ package presets
 import (
 	"time"
 
-	"github.com/ethereum/go-ethereum/log"
-
 	challengerConfig "github.com/ethereum-optimism/optimism/op-challenger/config"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
 	"github.com/ethereum-optimism/optimism/op-devstack/dsl"
 	"github.com/ethereum-optimism/optimism/op-devstack/dsl/proofs"
 	"github.com/ethereum-optimism/optimism/op-devstack/sysgo"
 	"github.com/ethereum-optimism/optimism/op-service/clock"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 )
 
 type Minimal struct {
@@ -56,7 +55,7 @@ func (m *Minimal) AnchorStateRegistry() *dsl.AnchorStateRegistry {
 
 func (m *Minimal) AdvanceTime(amount time.Duration) {
 	m.T.Require().NotNil(m.timeTravel, "attempting to advance time on incompatible system")
-	m.L1EL.AdvanceTime(m.timeTravel, amount)
+	m.L1EL.AdvanceTime(m.timeTravel, amount, m.L1CL.BlockTime())
 }
 
 func (m *Minimal) proofValidationContext() (devtest.T, *dsl.L1ELNode, []*dsl.L2Network) {

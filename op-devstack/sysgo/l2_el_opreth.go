@@ -4,15 +4,18 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
+	"github.com/ethereum-optimism/optimism/op-devstack/stack"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/logpipe"
 	"github.com/ethereum-optimism/optimism/op-service/tasks"
 	"github.com/ethereum-optimism/optimism/op-service/testutils/tcpproxy"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 // OpRethConfig holds the configurable knobs applied to an op-reth node before it is started.
@@ -27,6 +30,10 @@ type OpRethConfig struct {
 	// runtime otherwise enables proofs-history on every op-reth node; some CLI-superset binaries
 	// reject --proofs-history in the mode under test.
 	DisableProofsHistory bool
+	// InteropURLs are the interop filter HTTP endpoints, combined by quorum. With none, on a chain
+	// that schedules interop, devstack starts a filter that accepts every interop tx and points the
+	// node at it; op-reth itself would reject every interop tx without a filter.
+	InteropURLs []string
 }
 
 // DefaultOpRethConfig returns a zero-valued OpRethConfig that callers can mutate via OpRethOptions.
@@ -96,7 +103,7 @@ func OpRethWithInteropURL(interopURL string) OpRethOption {
 		if interopURL == "" {
 			return
 		}
-		cfg.ExtraArgs = append(cfg.ExtraArgs, "--rollup.interop-http="+interopURL)
+		cfg.InteropURLs = append(cfg.InteropURLs, interopURL)
 	})
 }
 
@@ -118,6 +125,11 @@ type OpReth struct {
 	// Each entry is of the form "key=value".
 	env []string
 
+	// dataDirs lists every directory holding chain data, including --datadir;
+	// initCmds populate them from genesis.
+	dataDirs []string
+	initCmds [][]string
+
 	p devtest.T
 
 	sub *SubProcess
@@ -126,6 +138,7 @@ type OpReth struct {
 }
 
 var _ L2ELNode = (*OpReth)(nil)
+var _ stack.Wipeable = (*OpReth)(nil)
 
 func (n *OpReth) Start() {
 	n.mu.Lock()
@@ -237,6 +250,29 @@ func (n *OpReth) Stop() {
 	err := n.sub.Stop(true)
 	n.p.Require().NoError(err, "Must stop")
 	n.sub = nil
+}
+
+// Wipe deletes the node's chain data and re-initializes it from genesis, so the
+// next Start begins with an empty chain. Stop/Start alone keeps the datadir.
+func (n *OpReth) Wipe() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.p.Require().Nil(n.sub, "op-reth %s must be stopped before wiping", n.name)
+	n.p.Logger().Info("Wiping op-reth", "name", n.name, "chain", n.chainID)
+	n.initData()
+}
+
+// initData resets dataDirs and runs initCmds. Callers must hold n.mu or have exclusive access.
+func (n *OpReth) initData() {
+	require := n.p.Require()
+	for _, dir := range n.dataDirs {
+		require.NoError(os.RemoveAll(dir), "must remove %s", dir)
+		require.NoError(os.MkdirAll(dir, 0o755), "must create %s", dir)
+	}
+	for _, args := range n.initCmds {
+		out, err := exec.CommandContext(n.p.Ctx(), n.execPath, args...).CombinedOutput()
+		require.NoError(err, "must run op-reth %s: %s", strings.Join(args, " "), string(out))
+	}
 }
 
 // Callers must hold n.mu.

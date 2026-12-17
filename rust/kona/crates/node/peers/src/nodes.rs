@@ -25,6 +25,12 @@ impl BootNodes {
         }
     }
 
+    /// Returns these bootnodes, or the built-in ones of the chain with `chain_id` if there are
+    /// none: bootnodes given to the node replace the built-in ones, as in op-node.
+    pub fn or_built_in(self, chain_id: u64) -> Self {
+        if self.is_empty() { Self::from_chain_id(chain_id) } else { self }
+    }
+
     /// Returns the bootnodes for the mainnet.
     pub fn mainnet() -> Self {
         Self(OP_BOOTNODES.clone())
@@ -49,12 +55,12 @@ impl BootNodes {
 lazy_static! {
     /// Default op bootnodes to use.
     static ref OP_BOOTNODES: Vec<BootNode> = OP_RAW_BOOTNODES.iter()
-        .map(|raw| BootNode::parse_bootnode(raw))
+        .map(|raw| BootNode::parse_bootnode(raw).expect("built-in bootnodes are valid"))
         .collect();
 
     /// Default op testnet bootnodes to use.
     static ref OP_TESTNET_BOOTNODES: Vec<BootNode> = OP_RAW_TESTNET_BOOTNODES.iter()
-        .map(|raw| BootNode::parse_bootnode(raw))
+        .map(|raw| BootNode::parse_bootnode(raw).expect("built-in bootnodes are valid"))
         .collect();
 }
 
@@ -110,10 +116,11 @@ pub static OP_RAW_TESTNET_BOOTNODES: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use discv5::{Enr, enr::EnrPublicKey};
+    use discv5::Enr;
+    use enr::EnrPublicKey;
     use std::str::FromStr;
 
-    use kona_genesis::{BASE_MAINNET_CHAIN_ID, OP_MAINNET_CHAIN_ID, OP_SEPOLIA_CHAIN_ID};
+    use kona_genesis::{OP_MAINNET_CHAIN_ID, OP_SEPOLIA_CHAIN_ID};
 
     use super::*;
 
@@ -125,12 +132,8 @@ mod tests {
 
     #[test]
     fn test_parse_raw_bootnodes() {
-        for raw in OP_RAW_BOOTNODES {
-            BootNode::parse_bootnode(raw);
-        }
-
-        for raw in OP_RAW_TESTNET_BOOTNODES {
-            BootNode::parse_bootnode(raw);
+        for raw in OP_RAW_BOOTNODES.iter().chain(OP_RAW_TESTNET_BOOTNODES) {
+            BootNode::parse_bootnode(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
         }
     }
 
@@ -153,11 +156,16 @@ mod tests {
 
         let unknown = BootNodes::from_chain_id(0);
         assert!(unknown.is_empty());
+    }
 
-        // Base was removed from the superchain registry, so its chain id no
-        // longer resolves to a known parent and yields no bootnodes.
-        let base = BootNodes::from_chain_id(BASE_MAINNET_CHAIN_ID);
-        assert!(base.is_empty());
+    /// The built-in bootnodes are used only if none are given, so that an operator can replace
+    /// them, such as with ones inside the allowed subnets.
+    #[test]
+    fn test_bootnodes_or_built_in() {
+        assert_eq!(BootNodes::default().or_built_in(OP_MAINNET_CHAIN_ID), BootNodes::mainnet());
+
+        let given = BootNodes(vec![BootNodes::testnet().0[0].clone()]);
+        assert_eq!(given.clone().or_built_in(OP_MAINNET_CHAIN_ID), given);
     }
 
     #[test]
