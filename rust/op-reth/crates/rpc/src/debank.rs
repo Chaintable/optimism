@@ -13,8 +13,9 @@ use alloy_rpc_types_eth::Header;
 use reth_db_api::models::{AccountBeforeTx, BlockNumberAddress};
 use reth_primitives_traits::{Block, RecoveredBlock, StorageEntry, Transaction};
 use reth_trie::EMPTY_ROOT_HASH;
-use revm::{DatabaseRef, database::BundleState, interpreter::InstructionResult};
-use revm_bytecode::opcode::OpCode;
+use revm::{
+    DatabaseRef, bytecode::opcode::OpCode, database::BundleState, interpreter::InstructionResult,
+};
 use revm_inspectors::tracing::{
     CallTraceArena,
     types::{CallKind, CallLog, CallTraceNode, TraceMemberOrder},
@@ -359,13 +360,14 @@ where
 {
     fn from((receipt, tx, deposit_nonce, l1_fee): (&R, &T, Option<u64>, Option<u128>)) -> Self {
         let gas_price = match l1_fee {
-            None => U256::from(receipt.effective_gas_price()),
-            Some(l1_fee) => {
+            // The post-exec transaction uses no gas and pays no L1 fee.
+            Some(l1_fee) if receipt.gas_used() != 0 => {
                 let effective_gas_price = U256::from(receipt.effective_gas_price());
                 let gas_used = U256::from(receipt.gas_used());
                 let l1_fee = U256::from(l1_fee);
                 (l1_fee / gas_used) + effective_gas_price
             }
+            _ => U256::from(receipt.effective_gas_price()),
         };
         Self {
             id: receipt.transaction_hash().to_string(),

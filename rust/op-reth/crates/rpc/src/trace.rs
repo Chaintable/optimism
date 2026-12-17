@@ -5,14 +5,13 @@ use crate::debank::{
 };
 use alloy_consensus::{BlockHeader, transaction::TxHashRef};
 use alloy_eips::BlockId;
-use alloy_evm::evm::EvmFactoryExt;
 use alloy_rpc_types_eth::Header;
 use async_trait::async_trait;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use op_alloy_consensus::OpReceipt;
 use op_alloy_rpc_types::OpTransactionReceipt;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
-use reth_evm::ConfigureEvm;
+use reth_evm::{Evm, block::BlockExecutor};
 use reth_primitives_traits::{BlockBody, RecoveredBlock};
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_eth_api::{
@@ -20,9 +19,11 @@ use reth_rpc_eth_api::{
     helpers::{EthBlocks, LoadReceipt, TraceExt},
 };
 use reth_rpc_eth_types::{EthApiError, cache::db::StateCacheDb};
-use reth_storage_api::{ChangeSetReader, StorageChangeSetReader};
-use revm::{context_interface::Block, database::states::bundle_state::BundleRetention};
-use revm_bytecode::opcode::OpCode;
+use reth_storage_api::{ChangeSetReader, StateProvider, StorageChangeSetReader};
+use revm::{
+    bytecode::opcode::OpCode, context_interface::Block,
+    database::states::bundle_state::BundleRetention,
+};
 use revm_inspectors::tracing::{OpcodeFilter, TracingInspector, TracingInspectorConfig};
 
 #[rpc(server, namespace = "trace")]
@@ -226,8 +227,6 @@ where
     <Eth as RpcNodeCore>::Provider: ChangeSetReader + StorageChangeSetReader,
     reth_evm::BlockEnvFor<Eth::Evm>: Block,
 {
-    use reth_rpc_eth_types::cache::db::StateProviderTraitObjWrapper;
-
     let block = eth.recovered_block(block_id);
     let ((evm_env, _), block) = futures::try_join!(eth.evm_env_at(block_id), block)?;
 
@@ -240,20 +239,16 @@ where
     eth.spawn_blocking_io_fut(move |this| async move {
         let block_hash = block.hash();
         let block_number: u64 = evm_env.block_env.number().saturating_to();
-        let base_fee = evm_env.block_env.basefee();
 
         let post_state = this.state_at_block_id(block_hash.into()).await?;
         let exec_state = this.state_at_block_id(parent_hash.into()).await?;
 
         let mut db: StateCacheDb = State::builder()
-            .with_database(StateProviderDatabase::new(StateProviderTraitObjWrapper(exec_state)))
+            .with_database(StateProviderDatabase::new(exec_state.into_evm_state_provider()))
             .with_bundle_update()
             .build();
 
-        this.apply_pre_execution_changes(&block, &mut db)?;
-
         let log_index_cell = std::cell::RefCell::new(0usize);
-        let mut idx = 0u64;
 
         let mut trace_cfg = TracingInspectorConfig::default_parity()
             .set_steps(true)
@@ -261,30 +256,34 @@ where
             .set_exclude_precompile_calls(false);
         trace_cfg.record_opcodes_filter = Some(OpcodeFilter::new().enabled(OpCode::SSTORE));
 
-        let results: Vec<TraceEntry> = this
-            .evm_config()
-            .evm_factory()
-            .create_tracer(&mut db, evm_env, TracingInspector::new(trace_cfg))
-            .try_trace_many(block.transactions_recovered(), |mut ctx| {
-                use alloy_rpc_types_eth::TransactionInfo;
-                let tx_info = TransactionInfo {
-                    hash: Some(*ctx.tx.tx_hash()),
-                    index: Some(idx),
-                    block_hash: Some(block_hash),
-                    block_number: Some(block_number),
-                    base_fee: Some(base_fee),
-                    block_timestamp: Some(block.timestamp()),
-                };
-                idx += 1;
-                let traces = build_debank_traces(
-                    tx_info.hash.unwrap(),
-                    ctx.take_inspector().into_traces(),
+        // Replay through the block executor instead of a bare EVM. The executor applies the
+        // block's pre-execution changes and the per-transaction changes on top of each EVM
+        // result (post-exec gas refunds), and it does not run the synthetic post-exec
+        // transaction through the EVM, so that transaction yields no traces.
+        let mut results: Vec<TraceEntry> = Vec::with_capacity(block.body().transactions().len());
+        {
+            let mut executor = this.inspected_block_executor(
+                &block,
+                &mut db,
+                evm_env,
+                TracingInspector::new(trace_cfg),
+            )?;
+            executor.evm_mut().enable_inspector();
+
+            for tx in block.transactions_recovered() {
+                let output = executor
+                    .execute_transaction_without_commit(tx)
+                    .map_err(Eth::Error::from_eth_err)?;
+                let (_, inspector, _) = executor.evm_mut().components_mut();
+                let inspector = core::mem::replace(inspector, TracingInspector::new(trace_cfg));
+                results.push(build_debank_traces(
+                    *tx.tx_hash(),
+                    inspector.into_traces(),
                     &log_index_cell,
-                );
-                Ok::<_, Eth::Error>(traces)
-            })
-            .commit_last_tx()
-            .collect::<Result<_, _>>()?;
+                ));
+                executor.commit_transaction(output);
+            }
+        }
 
         db.merge_transitions(BundleRetention::PlainState);
         let bundle = db.take_bundle();
@@ -298,7 +297,7 @@ where
         let storage_diff = get_storage_diffs_from_changesets(
             account_changesets,
             storage_changesets,
-            StateProviderDatabase::new(StateProviderTraitObjWrapper(post_state)),
+            StateProviderDatabase::new(post_state.into_evm_state_provider()),
         )
         .map_err(|err| {
             Eth::Error::from_eth_err(EthApiError::EvmCustom(format!(
