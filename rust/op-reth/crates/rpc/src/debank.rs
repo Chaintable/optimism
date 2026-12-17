@@ -360,7 +360,7 @@ where
 {
     fn from((receipt, tx, deposit_nonce, l1_fee): (&R, &T, Option<u64>, Option<u128>)) -> Self {
         let gas_price = match l1_fee {
-            // The post-exec transaction uses no gas and pays no L1 fee.
+            // A transaction that used no gas has no L1 fee to spread over its gas.
             Some(l1_fee) if receipt.gas_used() != 0 => {
                 let effective_gas_price = U256::from(receipt.effective_gas_price());
                 let gas_used = U256::from(receipt.gas_used());

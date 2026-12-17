@@ -4,11 +4,11 @@ use crate::debank::{
     get_storage_contracts_from_genesis, get_storage_diffs_from_changesets,
 };
 use alloy_consensus::{BlockHeader, transaction::TxHashRef};
-use alloy_eips::BlockId;
+use alloy_eips::{BlockId, Typed2718};
 use alloy_rpc_types_eth::Header;
 use async_trait::async_trait;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use op_alloy_consensus::OpReceipt;
+use op_alloy_consensus::{OpReceipt, POST_EXEC_TX_TYPE_ID};
 use op_alloy_rpc_types::OpTransactionReceipt;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{Evm, block::BlockExecutor};
@@ -118,10 +118,15 @@ where
             return Err(EthApiError::HeaderNotFound(block_id).into());
         };
 
+        // The post-exec transaction is synthesized by the protocol and is not reported. The gas
+        // refunds it carries are already part of the `gas_used` of the transactions they apply to.
         let mut debank_txs: Vec<DebankTransaction> =
             Vec::with_capacity(block.body().transactions().len());
         for index in 0..block.body().transactions().len() {
             let tx = &block.body().transactions()[index];
+            if tx.ty() == POST_EXEC_TX_TYPE_ID {
+                continue;
+            }
             let receipt = &receipts[index];
             let deposit_nonce = get_deposit_nonce(receipt);
             let l1_fee = get_l1_fee(receipt);
@@ -259,7 +264,7 @@ where
         // Replay through the block executor instead of a bare EVM. The executor applies the
         // block's pre-execution changes and the per-transaction changes on top of each EVM
         // result (post-exec gas refunds), and it does not run the synthetic post-exec
-        // transaction through the EVM, so that transaction yields no traces.
+        // transaction through the EVM.
         let mut results: Vec<TraceEntry> = Vec::with_capacity(block.body().transactions().len());
         {
             let mut executor = this.inspected_block_executor(
@@ -276,11 +281,16 @@ where
                     .map_err(Eth::Error::from_eth_err)?;
                 let (_, inspector, _) = executor.evm_mut().components_mut();
                 let inspector = core::mem::replace(inspector, TracingInspector::new(trace_cfg));
-                results.push(build_debank_traces(
-                    *tx.tx_hash(),
-                    inspector.into_traces(),
-                    &log_index_cell,
-                ));
+                // The post-exec transaction is not reported. The inspector never saw it, which
+                // leaves only the empty root node of a fresh trace arena, and that node must not
+                // become a trace.
+                if tx.ty() != POST_EXEC_TX_TYPE_ID {
+                    results.push(build_debank_traces(
+                        *tx.tx_hash(),
+                        inspector.into_traces(),
+                        &log_index_cell,
+                    ));
+                }
                 executor.commit_transaction(output);
             }
         }
