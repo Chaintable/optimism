@@ -45,7 +45,7 @@ require (
 	github.com/multiformats/go-multiaddr-dns v0.6.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
-	github.com/protolambda/ctxlock v0.1.0
+	github.com/protolambda/ctxlock v0.2.0
 	github.com/stretchr/testify v1.12.1
 	github.com/urfave/cli/v2 v2.27.6
 	go.etcd.io/bbolt v1.3.6
