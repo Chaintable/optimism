@@ -16,27 +16,28 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/log"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/devkeys"
 	"github.com/ethereum-optimism/optimism/op-core/interop/depset"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
 	"github.com/ethereum-optimism/optimism/op-devstack/shared/rustbin"
+	"github.com/ethereum-optimism/optimism/op-service/client"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/logpipe"
 )
 
-// zkProposerReadyMessage is the structured tracing message kona-sp1-proposer
+// zkProposerReadyMessage is the structured tracing message op-zk-proposer
 // emits once config validation and provider construction have completed; the
 // launcher matches it to detect startup.
 const (
-	zkProposerReadyMessage   = "kona-sp1-proposer started"
-	konaSP1ELFDirEnv         = "KONA_SP1_ELF_DIR"
-	konaSP1ProposerEnvPrefix = "KONA_SP1_PROPOSER"
+	zkProposerReadyMessage = "op-zk-proposer started"
+	konaSP1ELFDirEnv       = "KONA_SP1_ELF_DIR"
+	opZKProposerEnvPrefix  = "OP_ZK_PROPOSER"
 )
 
 func zkProposerEnv(suffix, value string) string {
-	return konaSP1ProposerEnvPrefix + "_" + suffix + "=" + value
+	return opZKProposerEnvPrefix + "_" + suffix + "=" + value
 }
 
 func loadZKProgramVKey(elfDir string) (common.Hash, error) {
@@ -67,24 +68,43 @@ func loadZKProgramVKey(elfDir string) (common.Hash, error) {
 }
 
 type zkProposerConfig struct {
-	ProposalInterval *time.Duration
-	FastFinality     bool
-	Metrics          bool
+	ProposalInterval      *time.Duration
+	FastFinality          bool
+	Metrics               bool
+	LogPath               string
+	RangeGasLimit         uint64
+	RangeSplitCount       uint64
+	TestingMaxRangeChains uint64
+	// OwnedCreator is a dev key so it can be named before the system's keys exist.
+	OwnedCreator devkeys.Key
+	// L2RPCProxy, when set, starts a proxy in front of an L2 EL endpoint and
+	// returns the URL the proposer uses instead.
+	L2RPCProxy func(p devtest.T, name string, targetURL string) string
 }
 
-// ZKProposerOption configures the kona-sp1-proposer process started by
+// ZKProposerRuntime is the opaque handle for a running op-zk-proposer.
+type ZKProposerRuntime struct {
+	metricsClient client.HTTP
+}
+
+// MetricsClient returns the optional process-owned metrics transport.
+func (r *ZKProposerRuntime) MetricsClient() client.HTTP {
+	return r.metricsClient
+}
+
+// ZKProposerOption configures the op-zk-proposer process started by
 // devstack.
 type ZKProposerOption func(cfg *zkProposerConfig)
 
 // WithZKProposalInterval overrides the proposal interval passed to
-// kona-sp1-proposer.
+// op-zk-proposer.
 func WithZKProposalInterval(interval time.Duration) ZKProposerOption {
 	return func(cfg *zkProposerConfig) {
 		cfg.ProposalInterval = &interval
 	}
 }
 
-// WithZKFastFinality makes the proposer prove every game it owns while it
+// WithZKFastFinality makes the proposer prove every game it creates while it
 // is still unchallenged.
 func WithZKFastFinality() ZKProposerOption {
 	return func(cfg *zkProposerConfig) {
@@ -92,15 +112,54 @@ func WithZKFastFinality() ZKProposerOption {
 	}
 }
 
-// WithZKMetrics exposes the proposer's Prometheus metrics on a port the
-// proposer picks and reports, returned by StartZKProposer (metrics are
-// disabled by default). Tests use this to observe internal counters, e.g.
-// concurrent defense-task spawning. The proposer owns the port so that no
-// window exists between choosing it and binding it, in which another socket
-// could take it.
+// WithZKMetrics enables proposer-state verification through the acceptance-test
+// DSL. Metrics are disabled by default. The proposer owns its selected port.
 func WithZKMetrics() ZKProposerOption {
 	return func(cfg *zkProposerConfig) {
 		cfg.Metrics = true
+	}
+}
+
+// WithZKLogPath sets how the proposer proves logs below a local safe head:
+// "table" (the proposer's default) or "receipts".
+func WithZKLogPath(path string) ZKProposerOption {
+	return func(cfg *zkProposerConfig) {
+		cfg.LogPath = path
+	}
+}
+
+// WithZKRangeGasLimit sets the range and consolidation request gas limit. The
+// mock provider proves nothing, so the limit only drives the proposer's
+// estimate checks: a small one makes it bisect spans. Zero keeps the proposer
+// default.
+func WithZKRangeGasLimit(limit uint64) ZKProposerOption {
+	return func(cfg *zkProposerConfig) {
+		cfg.RangeGasLimit = limit
+	}
+}
+
+// WithZKRangeSplitCount sets the number of chunks each game span is proven in,
+// between 1 and 128. A span shorter than the count gets one timestamp per
+// chunk. Zero keeps the proposer default.
+func WithZKRangeSplitCount(count uint64) ZKProposerOption {
+	return func(cfg *zkProposerConfig) {
+		cfg.RangeSplitCount = count
+	}
+}
+
+// WithZKTestingMaxRangeChains sets the proposer's testing-only cap on the chains
+// of one range request. Zero keeps the proposer default, no limit.
+func WithZKTestingMaxRangeChains(limit uint64) ZKProposerOption {
+	return func(cfg *zkProposerConfig) {
+		cfg.TestingMaxRangeChains = limit
+	}
+}
+
+// WithZKOwnedCreator makes the proposer extend and defend games created by
+// the account of key, as it does its own.
+func WithZKOwnedCreator(key devkeys.Key) ZKProposerOption {
+	return func(cfg *zkProposerConfig) {
+		cfg.OwnedCreator = key
 	}
 }
 
@@ -122,10 +181,9 @@ func newZKProposerConfig(opts ...ZKProposerOption) (zkProposerConfig, error) {
 	return cfg, nil
 }
 
-// startZKProposer launches the Rust kona-sp1-proposer binary against the ZK
+// startZKProposer launches the Rust op-zk-proposer binary against the ZK
 // dispute game type. The process has no HTTP API and is configured through
-// environment variables. It returns the loopback address of the proposer's
-// metrics endpoint, empty unless WithZKMetrics was set.
+// environment variables.
 func startZKProposer(
 	t devtest.T,
 	keys devkeys.Keys,
@@ -141,7 +199,7 @@ func startZKProposer(
 	programVKey common.Hash,
 	elfDir string,
 	proposerOpts ...ZKProposerOption,
-) string {
+) *ZKProposerRuntime {
 	require := t.Require()
 	cfg, err := newZKProposerConfig(proposerOpts...)
 	require.NoError(err, "invalid ZK proposer config")
@@ -151,24 +209,26 @@ func startZKProposer(
 
 	execPath, err := rustbin.Spec{
 		SrcDir:  "rust/kona",
-		Package: "kona-sp1-proposer",
-		Binary:  "kona-sp1-proposer",
+		Package: "op-zk-proposer",
+		Binary:  "op-zk-proposer",
 	}.EnsureExists(t.Ctx(), t.Logger())
-	require.NoError(err, "prepare kona-sp1-proposer binary")
-	require.NotEmpty(execPath, "kona-sp1-proposer binary path resolved")
+	require.NoError(err, "prepare op-zk-proposer binary")
+	require.NotEmpty(execPath, "op-zk-proposer binary path resolved")
 
 	// The proposer checks and loads program artifacts at
-	// KONA_SP1_PROPOSER_PRESTATES_URL/<vkey>.agg.bin.gz and .range.bin.gz, mirroring
-	// op-challenger's --prestates-url convention. The aggregation vkey embeds
-	// the range program's vkey, so it keys both ELFs. Devstack publishes the
-	// real ELFs, gzipped, when KONA_SP1_ELF_DIR is set; otherwise stub bytes
-	// suffice, since the devstack deploys the mock verifier and the mock
-	// proof provider never executes the ELFs and skips vkey verification.
+	// OP_ZK_PROPOSER_PRESTATES_URL/<vkey>.agg.bin.gz, .range.bin.gz, and
+	// .log.bin.gz, mirroring op-challenger's --prestates-url convention. The
+	// aggregation vkey embeds the range program's vkey, which embeds the
+	// log-commitment program's vkey, so it keys all three ELFs. Devstack
+	// publishes the real ELFs, gzipped, when KONA_SP1_ELF_DIR is set; otherwise
+	// stub bytes suffice, since the devstack deploys the mock verifier and the
+	// mock proof provider never executes the ELFs and skips vkey verification.
 	// Either way the file:// path is exercised.
 	prestatesDir := t.TempDir()
 	sources := map[string]func() (io.ReadCloser, error){
 		".agg.bin.gz":   elfSource(elfDir, "super-aggregation-elf"),
 		".range.bin.gz": elfSource(elfDir, "super-range-elf"),
+		".log.bin.gz":   elfSource(elfDir, "log-commitment-elf"),
 	}
 	for suffix, open := range sources {
 		writePrestateArtifact(t, open, filepath.Join(prestatesDir, programVKey.Hex()+suffix))
@@ -182,6 +242,9 @@ func startZKProposer(
 	rollupPaths := make([]string, len(l2Nets))
 	for i, l2Net := range l2Nets {
 		l2RPCs[i] = l2ELs[i].UserRPC()
+		if cfg.L2RPCProxy != nil {
+			l2RPCs[i] = cfg.L2RPCProxy(t, l2Net.ChainID().String(), l2RPCs[i])
+		}
 		rollupData, err := json.Marshal(l2Net.rollupCfg)
 		require.NoError(err, "must marshal rollup config")
 		rollupPath := filepath.Join(configDir, fmt.Sprintf("rollup-%v.json", l2Net.ChainID()))
@@ -217,12 +280,31 @@ func startZKProposer(
 		zkProposerEnv("PROPOSAL_SAFETY", "safe"),
 		zkProposerEnv("FETCH_INTERVAL", "2"),
 		zkProposerEnv("LOG_FORMAT", "json"),
+		// Keeps every collection's preimages and log trees on disk, so devstack runs cover DATA_DIR.
+		zkProposerEnv("DATA_DIR", t.TempDir()),
 	}
 	if cfg.ProposalInterval != nil {
 		env = append(env, zkProposerEnv("PROPOSAL_INTERVAL_SECONDS", strconv.FormatUint(uint64(*cfg.ProposalInterval/time.Second), 10)))
 	}
 	if cfg.FastFinality {
 		env = append(env, zkProposerEnv("FAST_FINALITY_MODE", "true"))
+	}
+	if cfg.LogPath != "" {
+		env = append(env, zkProposerEnv("LOG_PATH", cfg.LogPath))
+	}
+	if cfg.RangeGasLimit != 0 {
+		env = append(env, zkProposerEnv("RANGE_GAS_LIMIT", strconv.FormatUint(cfg.RangeGasLimit, 10)))
+	}
+	if cfg.RangeSplitCount != 0 {
+		env = append(env, zkProposerEnv("RANGE_SPLIT_COUNT", strconv.FormatUint(cfg.RangeSplitCount, 10)))
+	}
+	if cfg.TestingMaxRangeChains != 0 {
+		env = append(env, zkProposerEnv("TESTING_MAX_RANGE_CHAINS", strconv.FormatUint(cfg.TestingMaxRangeChains, 10)))
+	}
+	if cfg.OwnedCreator != nil {
+		ownedCreator, err := keys.Address(cfg.OwnedCreator)
+		require.NoError(err, "need owned creator address for ZK proposer")
+		env = append(env, zkProposerEnv("OWNED_CREATORS", ownedCreator.Hex()))
 	}
 	// Always pin the metrics port so inherited host configuration cannot
 	// reach every devstack proposer and collide across parallel systems.
@@ -234,8 +316,8 @@ func startZKProposer(
 	}
 	env = append(env, zkProposerEnv("METRICS_PORT", metricsPort))
 
-	logOut := logpipe.ToLoggerWithMinLevel(t.Logger().New("component", "kona-sp1-proposer", "src", "stdout"), log.LevelWarn)
-	logErr := logpipe.ToLoggerWithMinLevel(t.Logger().New("component", "kona-sp1-proposer", "src", "stderr"), log.LevelWarn)
+	logOut := logpipe.ToLoggerWithMinLevel(t.Logger().New("component", "op-zk-proposer", "src", "stdout"), log.LevelWarn)
+	logErr := logpipe.ToLoggerWithMinLevel(t.Logger().New("component", "op-zk-proposer", "src", "stderr"), log.LevelWarn)
 	startedChan := make(chan logpipe.LogEntry, 1)
 
 	onLogEntry := func(e logpipe.LogEntry) {
@@ -258,7 +340,7 @@ func startZKProposer(
 	})
 	sub := NewSubProcess(t, stdOutLogs, stdErrLogs)
 
-	require.NoError(sub.Start(execPath, nil, env), "must start kona-sp1-proposer")
+	require.NoError(sub.Start(execPath, nil, env), "must start op-zk-proposer")
 
 	// Wait for the startup line, but fail fast if the process exits first
 	// (e.g. a crash on boot) rather than blocking until the test times out.
@@ -269,20 +351,22 @@ func startZKProposer(
 		select {
 		case started = <-startedChan:
 		default:
-			require.FailNow("kona-sp1-proposer exited before its startup line was emitted")
+			require.FailNow("op-zk-proposer exited before its startup line was emitted")
 		}
 	case <-t.Ctx().Done():
-		require.NoError(t.Ctx().Err(), "need kona-sp1-proposer startup")
+		require.NoError(t.Ctx().Err(), "need op-zk-proposer startup")
 	}
 
 	var metricsAddr string
+	var metricsClient client.HTTP
 	if cfg.Metrics {
 		metricsAddr = loopbackMetricsAddr(t, started)
+		metricsClient = client.NewBasicHTTPClient("http://"+metricsAddr, t.Logger())
 	}
 
-	t.Logger().Info("kona-sp1-proposer is up",
+	t.Logger().Info("op-zk-proposer is up",
 		"chain", proposerChainID, "factory", factoryAddr, "metricsAddr", metricsAddr)
-	return metricsAddr
+	return &ZKProposerRuntime{metricsClient: metricsClient}
 }
 
 // loopbackMetricsAddr reads the metrics address the proposer reports on its
@@ -290,7 +374,7 @@ func startZKProposer(
 // which is not an address the test process can dial.
 func loopbackMetricsAddr(t devtest.T, started logpipe.LogEntry) string {
 	reported, _ := started.FieldValue("metrics_addr").(string)
-	t.Require().NotEmpty(reported, "kona-sp1-proposer must report its metrics address")
+	t.Require().NotEmpty(reported, "op-zk-proposer must report its metrics address")
 	_, port, err := net.SplitHostPort(reported)
 	t.Require().NoErrorf(err, "parse reported metrics address %q", reported)
 	return net.JoinHostPort("127.0.0.1", port)
@@ -318,8 +402,7 @@ func elfSource(elfDir, name string) func() (io.ReadCloser, error) {
 }
 
 // writePrestateArtifact gzips the program ELF from open into dst, one of the
-// `<vkey>.agg.bin.gz` / `<vkey>.range.bin.gz` artifacts the proposer's
-// prestate check looks for.
+// prestate artifacts the proposer loads.
 func writePrestateArtifact(t devtest.T, open func() (io.ReadCloser, error), dst string) {
 	require := t.Require()
 	in, err := open()

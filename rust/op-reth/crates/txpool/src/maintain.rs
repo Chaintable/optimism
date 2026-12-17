@@ -9,7 +9,10 @@ pub(crate) const FAILSAFE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60)
 
 use crate::{
     conditional::MaybeConditionalTransaction,
-    interop::{MaybeInteropTransaction, is_interop_tx, is_stale_interop, is_valid_interop},
+    interop::{
+        MaybeInteropTransaction, earliest_inclusion_timestamp, is_interop_tx, is_stale_interop,
+        is_valid_interop,
+    },
     interop_filter::{InteropFilterClient, InteropTxValidatorError, InteropValidationResult},
     validator::CHECK_ACCESS_LIST_TIMEOUT_SECS,
 };
@@ -20,7 +23,7 @@ use futures_util::{FutureExt, Stream, StreamExt, future::BoxFuture};
 use metrics::{Gauge, Histogram};
 use reth_chain_state::CanonStateNotification;
 use reth_metrics::{Metrics, metrics::Counter};
-use reth_primitives_traits::NodePrimitives;
+use reth_optimism_primitives::OpPrimitives;
 use reth_transaction_pool::{PoolTransaction, TransactionPool};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -132,15 +135,14 @@ impl InteropFilter for InteropFilterClient {
 
 /// Returns a spawnable future for maintaining the state of the conditional txs in the transaction
 /// pool.
-pub fn maintain_transaction_pool_conditional_future<N, Pool, St>(
+pub fn maintain_transaction_pool_conditional_future<Pool, St>(
     pool: Pool,
     events: St,
 ) -> BoxFuture<'static, ()>
 where
-    N: NodePrimitives,
     Pool: TransactionPool + 'static,
     Pool::Transaction: MaybeConditionalTransaction,
-    St: Stream<Item = CanonStateNotification<N>> + Send + Unpin + 'static,
+    St: Stream<Item = CanonStateNotification<OpPrimitives>> + Send + Unpin + 'static,
 {
     async move {
         maintain_transaction_pool_conditional(pool, events).await;
@@ -153,23 +155,26 @@ where
 ///
 /// This listens for any new blocks and reorgs and updates the conditional txs in the
 /// transaction pool's state accordingly
-pub async fn maintain_transaction_pool_conditional<N, Pool, St>(pool: Pool, mut events: St)
+pub async fn maintain_transaction_pool_conditional<Pool, St>(pool: Pool, mut events: St)
 where
-    N: NodePrimitives,
     Pool: TransactionPool,
     Pool::Transaction: MaybeConditionalTransaction,
-    St: Stream<Item = CanonStateNotification<N>> + Send + Unpin + 'static,
+    St: Stream<Item = CanonStateNotification<OpPrimitives>> + Send + Unpin + 'static,
 {
     let metrics = MaintainPoolConditionalMetrics::default();
     loop {
         let Some(event) = events.next().await else { break };
         if let CanonStateNotification::Commit { new } = event {
+            // The payload builder does not check conditions, so evict every tx whose max bounds the
+            // next block must break: its number is the tip's plus one, its timestamp at least that.
             let block_attr = BlockConditionalAttributes {
-                number: new.tip().number(),
-                timestamp: new.tip().timestamp(),
+                number: new.tip().number() + 1,
+                timestamp: new.tip().timestamp() + 1,
             };
             let mut to_remove = Vec::new();
-            for tx in &pool.pooled_transactions() {
+            // Not `pooled_transactions()`: it hides the `Private`-origin txs that
+            // `eth_sendRawTransactionConditional` adds.
+            for tx in pool.all_transactions() {
                 if tx.transaction.has_exceeded_block_attributes(&block_attr) {
                     to_remove.push(*tx.hash());
                 }
@@ -183,16 +188,15 @@ where
 }
 
 /// Returns a spawnable future for maintaining the state of the interop tx in the transaction pool.
-pub fn maintain_transaction_pool_interop_future<N, Pool, St>(
+pub fn maintain_transaction_pool_interop_future<Pool, St>(
     pool: Pool,
     events: St,
     interop_client: InteropFilterClient,
 ) -> BoxFuture<'static, ()>
 where
-    N: NodePrimitives,
     Pool: TransactionPool + 'static,
     Pool::Transaction: MaybeInteropTransaction + Transaction + Clone,
-    St: Stream<Item = CanonStateNotification<N>> + Send + Unpin + 'static,
+    St: Stream<Item = CanonStateNotification<OpPrimitives>> + Send + Unpin + 'static,
 {
     async move {
         maintain_transaction_pool_interop(pool, events, interop_client).await;
@@ -204,15 +208,14 @@ where
 ///
 /// This listens for any new blocks and reorgs and updates the interop tx in the transaction pool's
 /// state accordingly
-pub async fn maintain_transaction_pool_interop<N, Pool, St, Filter>(
+pub async fn maintain_transaction_pool_interop<Pool, St, Filter>(
     pool: Pool,
     mut events: St,
     interop_client: Filter,
 ) where
-    N: NodePrimitives,
     Pool: TransactionPool,
     Pool::Transaction: MaybeInteropTransaction + Transaction + Clone,
-    St: Stream<Item = CanonStateNotification<N>> + Send + Unpin + 'static,
+    St: Stream<Item = CanonStateNotification<OpPrimitives>> + Send + Unpin + 'static,
     Filter: InteropFilter,
 {
     let metrics = MaintainPoolInteropMetrics::default();
@@ -246,7 +249,7 @@ pub async fn maintain_transaction_pool_interop<N, Pool, St, Filter>(
                     revalidate_stale_interop_txs(
                         &pool,
                         &interop_client,
-                        new.tip().timestamp(),
+                        earliest_inclusion_timestamp(new.tip().timestamp()),
                         &metrics,
                     )
                     .await;
@@ -395,6 +398,11 @@ where
 /// evicts those that are no longer admissible. Split out of the event loop so the eviction
 /// decision can be exercised against a real pool in tests.
 ///
+/// `inclusion_timestamp` is the earliest timestamp of a block that can still include a pooled tx
+/// ([`earliest_inclusion_timestamp`]). The filter is queried for it, refreshed deadlines count from
+/// it, and a tx whose deadline is not after it is evicted: the payload builder skips it in every
+/// block from now on.
+///
 /// A pooled interop tx is evicted when its deadline has passed, when it is no longer a cross-chain
 /// tx (`None`), or when revalidation returns a decisive invalid verdict
 /// ([`is_definitive_invalid`](crate::InvalidCrossTx::is_definitive_invalid)). A still-valid tx has
@@ -404,14 +412,14 @@ where
 async fn revalidate_stale_interop_txs<Pool, Filter>(
     pool: &Pool,
     interop_client: &Filter,
-    timestamp: u64,
+    inclusion_timestamp: u64,
     metrics: &MaintainPoolInteropMetrics,
 ) where
     Pool: TransactionPool,
     Pool::Transaction: MaybeInteropTransaction + Transaction + Clone,
     Filter: InteropFilter,
 {
-    let sweep = collect_interop_sweep(pool, timestamp);
+    let sweep = collect_interop_sweep(pool, inclusion_timestamp);
     metrics.set_interop_txs_in_pool(sweep.interop_count);
 
     remove_interop_txs(pool, sweep.to_remove, metrics, "expired interop deadline");
@@ -425,7 +433,8 @@ async fn revalidate_stale_interop_txs<Pool, Filter>(
             .filter_map(|hash| pool.get(hash).map(|pooled_tx| pooled_tx.transaction.clone()))
             .collect();
         let invalid_hashes =
-            revalidate_interop_txs(interop_client, txs_to_revalidate, timestamp, metrics).await;
+            revalidate_interop_txs(interop_client, txs_to_revalidate, inclusion_timestamp, metrics)
+                .await;
         remove_interop_txs(pool, invalid_hashes, metrics, "failed interop revalidation");
     }
 }

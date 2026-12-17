@@ -14,11 +14,11 @@ import (
 
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/blobstore"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 // FakeBeacon presents a beacon-node in testing, without leading any chain-building.
@@ -62,7 +62,10 @@ func (f *FakeBeacon) Start(addr string) error {
 		}
 	})
 	mux.HandleFunc("/eth/v1/config/spec", func(w http.ResponseWriter, r *http.Request) {
-		err := json.NewEncoder(w).Encode(&eth.APIConfigResponse{Data: eth.ReducedConfigData{SecondsPerSlot: eth.Uint64String(f.blockTime)}})
+		err := json.NewEncoder(w).Encode(&eth.APIConfigResponse{Data: eth.ReducedConfigData{
+			SecondsPerSlot: eth.Uint64String(f.blockTime),
+			SlotDurationMs: eth.Uint64String(f.blockTime * 1000),
+		}})
 		if err != nil {
 			f.log.Error("config handler err", "err", err)
 		}
@@ -76,11 +79,18 @@ func (f *FakeBeacon) Start(addr string) error {
 			return
 		}
 
-		query := r.URL.Query()
-		versionedHashesFromQueryHex := query["versioned_hashes"]
-		versionedHashesFromQuery := make([]common.Hash, 0, len(versionedHashesFromQueryHex))
-		for _, h := range versionedHashesFromQueryHex {
-			versionedHashesFromQuery = append(versionedHashesFromQuery, common.HexToHash(h))
+		// Clients send the hashes either as repeated params (op-node) or comma-joined in one (kona-node).
+		var versionedHashesFromQuery []common.Hash
+		for _, param := range r.URL.Query()["versioned_hashes"] {
+			for _, h := range strings.Split(param, ",") {
+				var hash common.Hash
+				if err := hash.UnmarshalText([]byte(h)); err != nil {
+					f.log.Error("invalid versioned hash in request", "url", r.URL, "err", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				versionedHashesFromQuery = append(versionedHashesFromQuery, hash)
+			}
 		}
 
 		blobs, err := f.LoadBlobsByHash(slot, versionedHashesFromQuery)

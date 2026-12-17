@@ -9,6 +9,7 @@
 # Each binary is its own subpackage/APK so images pull only what they run:
 # each Kona image pulls its matching binary, while op-challenger pulls just
 # kona-host. The op-stack-rust package itself is an empty meta package.
+# kona-zkvm-canary is deliberately not here; see melange/kona-zkvm-canary.yaml.
 package:
   name: op-stack-rust
   version: "0.0.0"
@@ -55,7 +56,7 @@ pipeline:
       install-output: "false"
       modroot: rust
       profile: "${MELANGE_CARGO_PROFILE}"
-      opts: --locked --package op-reth --package kona-node --package kona-host --package kona-client --package kona-sp1-proposer --package lokahi
+      opts: --locked --package op-reth --package kona-node --package kona-host --package kona-client --package op-zk-proposer --package lokahi
 
 subpackages:
   - name: op-reth
@@ -106,14 +107,14 @@ subpackages:
         with:
           opts: -g --remove-section=.note.package
 
-  - name: kona-sp1-proposer
-    description: kona-sp1-proposer — OP Stack SP1 fault proof proposer
+  - name: op-zk-proposer
+    description: op-zk-proposer — OP Stack SP1 fault proof proposer
     pipeline:
       - runs: |
           profile="${MELANGE_CARGO_PROFILE:-release}"
           install -Dm755 \
-            "${CARGO_TARGET_DIR}/rust/${profile}/kona-sp1-proposer" \
-            "${{targets.contextdir}}/usr/local/bin/kona-sp1-proposer"
+            "${CARGO_TARGET_DIR}/rust/${profile}/op-zk-proposer" \
+            "${{targets.contextdir}}/usr/local/bin/op-zk-proposer"
       - uses: strip
         with:
           opts: -g --remove-section=.note.package

@@ -3,7 +3,7 @@
 //!
 //! Ported from op-succinct's `fault-proof/src/proposer.rs` (@ 13716c2c),
 //! adapted for the super-root `ZKDisputeGame`: supernode-sourced claims,
-//! `parentIndex || superRootProof` extraData, prestate-based ownership, and
+//! `parentIndex || superRootProof` extraData, creator-plus-prestate ownership, and
 //! two-phase `DelayedWETH` bond claiming. The proving scheduler defends
 //! challenged games and, in fast finality mode, proves owned games while
 //! they are still unchallenged, via [`crate::proving`].
@@ -35,33 +35,39 @@ use tracing::Instrument;
 use crate::{
     L1Provider, TxErrorExt, ZK_GAME_TYPE,
     adapters::{
-        ProductionActionExecutor, ProductionL1View, ProductionProofEngine,
+        ProductionActionExecutor, ProductionL1View, ProductionL2BlockSource, ProductionProofEngine,
         ProductionSuperRootSource, SystemQueryTime,
     },
     config::{PrestatePrograms, ProofProviderKind, ProposalSafety, ProposerConfig, load_prestate},
-    contract::{DisputeGameFactory::DisputeGameFactoryInstance, GameStatus, ProposalStatus},
-    metrics::ProposerGauge,
+    contract::{
+        BondDistributionMode, DisputeGameFactory::DisputeGameFactoryInstance, GameStatus,
+        ProposalStatus,
+    },
+    metrics::{ProposerGauge, record_deadline_passed, record_proof_requests, token_balance},
     ports::{
         ActionExecutor, BondState, ClaimPreflight, GameLifecycle, L1View, ProofEngine, ProofInputs,
         QueryTime, SuperRootSource,
     },
     prover::{ProofKeys, ProofProvider, setup_proof_keys},
-    proving::{GameProofInputs, fetch_span_responses, is_unprovable, response_trusted},
-    signer::{FeeCaps, SignerLock},
+    proving::{
+        GameProofInputs, LogProofSettings, fetch_span_responses, is_unprovable, prepare_data_dir,
+        response_trusted,
+    },
+    signer::SignerLock,
     superroot::{SuperrootClient, zk_extra_data},
+    tx_sender::FeeCaps,
+    verifier::check_verifier_hash,
 };
 
 #[cfg(test)]
 mod scenario;
 
-/// Max allowed time (secs) between a game's deadline and the anchor game's deadline.
-///
-/// Games beyond this threshold are skipped during incremental syncs to cut startup latency and
-/// avoid caching stale data.
-///
-/// The 14-day window is chosen with a 7-day challenge period in mind, plus a 7-day buffer,
-/// ensuring all actionable games are included under normal conditions.
+/// Default cutoff between a game's deadline and the anchor game's deadline, in seconds.
+/// Configurable for factory discovery and pending-game eviction.
 pub const MAX_GAME_DEADLINE_LAG: u64 = 60 * 60 * 24 * 14; // 14 days
+
+/// Maximum lead of a game's L2 timestamp over local safe, in seconds.
+const MAX_FUTURE_GAME_TIMESTAMP_LAG: u64 = 60 * 60 * 24 * 14; // 14 days
 
 /// Nonzero identifier assigned to a proposer task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -70,7 +76,7 @@ pub(crate) struct TaskId(NonZeroU64);
 impl TaskId {
     fn allocate(next_task_id: &AtomicU64) -> Self {
         let task_id = next_task_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |task_id| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |task_id| {
                 if task_id == 0 { None } else { task_id.checked_add(1) }
             })
             .expect("task ID counter must be nonzero and not exhausted");
@@ -161,6 +167,14 @@ impl OperationSummary {
     }
 }
 
+/// Action eligibility: `Deferred` waits for sync; `Ineligible` abandons the action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionEligibility {
+    Eligible,
+    Deferred,
+    Ineligible,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskSuccess {
     Completed,
@@ -210,6 +224,25 @@ pub(crate) enum SyncDisposition {
     ConfirmedBlockUnavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AncestryDecision {
+    Allowed,
+    UnsupportedAnchor,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LastSuccessfulSync {
+    pinned_l1: crate::ports::L1BlockRef,
+    ancestry_decision: AncestryDecision,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StateSyncOutcome {
+    disposition: SyncDisposition,
+    ancestry_decision: AncestryDecision,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct CompactGameSummary {
     pub(crate) factory_index: U256,
@@ -246,21 +279,27 @@ pub(crate) struct CycleResult {
 /// Proposer identity for version tracking and startup logging.
 #[derive(Clone, Debug)]
 pub struct ProposerIdentity {
-    /// Crate version string.
+    /// Release version, e.g. `1.2.3`, or `0.0.0-dev` for an unreleased build.
     pub version: String,
+    /// Short commit SHA of the build, or `unknown` for an unreleased build.
+    pub commit: String,
 }
 
 impl ProposerIdentity {
     /// Creates a new `ProposerIdentity`.
     pub fn new() -> Self {
-        Self { version: env!("CARGO_PKG_VERSION").to_string() }
+        Self {
+            version: crate::version::version().to_string(),
+            commit: crate::version::short_sha().to_string(),
+        }
     }
 
     /// Logs the proposer identity and prestate artifact source at startup.
     pub fn log_startup_info(&self, prestates_url: &Url) {
         tracing::info!(
             version = %self.version,
-            prestates_url = %crate::config::redacted_url(prestates_url),
+            commit = %self.commit,
+            prestates_url = %kona_sources::redacted_url(prestates_url),
             "proposer identity",
         );
     }
@@ -301,8 +340,9 @@ pub struct Game {
     /// Informational for the create path; the defend path selects the
     /// proving program by it.
     pub absolute_prestate: B256,
-    /// The game's creator address (`gameCreator()`), used to limit fast-finality
-    /// spend to games created by this proposer's signer.
+    /// The game's creator address (`gameCreator()`). Ownership starts here: games whose creator
+    /// is the signer or listed in `OP_ZK_PROPOSER_OWNED_CREATORS` are owned, and so are adopted
+    /// copies (see `ProposerState::is_owned`).
     pub creator: Address,
     /// The game's own `DelayedWETH` address, from its immutable args. Bond
     /// reads and claims bind this address, not the currently registered one:
@@ -312,22 +352,9 @@ pub struct Game {
     /// The game's own `AnchorStateRegistry` address, from its immutable
     /// args. Finality checks for this game bind this address.
     pub anchor_state_registry: Address,
-}
-
-impl Game {
-    /// Returns true when the proposer owns this game's defense, resolution, and
-    /// claim lifecycle: its `absolutePrestate()` is in the known-prestates set
-    /// (artifacts loadable from `KONA_SP1_PROPOSER_PRESTATES_URL`, proving keys not poisoned).
-    ///
-    /// Lifecycle ownership is prestate-based, not creator-based. Claims stay
-    /// credit-driven, so iterating foreign games costs nothing where the proposer
-    /// holds no credit. The fast-finality scan applies a separate creator filter
-    /// before spending on an unchallenged game. Games created before a prestate
-    /// rotation stay owned because sync loads the prestate of every cached game,
-    /// not just the registered one.
-    pub fn is_owned(&self, known_prestates: &HashSet<B256>) -> bool {
-        known_prestates.contains(&self.absolute_prestate)
-    }
+    /// Whether the game's own `AnchorStateRegistry` last reported it blacklisted
+    /// or retired. A disallowed game can never be extended from or proven.
+    pub disallowed: bool,
 }
 
 impl From<&Game> for CompactGameSummary {
@@ -350,7 +377,9 @@ impl From<&Game> for CompactGameSummary {
 /// - `cursor`: Highest factory index processed in the prior sync. Each incremental sync walks
 ///   backward from the latest index to this value, then sets it to the new latest index.
 /// - `games`: cached metadata for every tracked game keyed by index
-/// - `invalid_games`: factory indices whose claims or ancestry are known to be invalid
+/// - `pending_games`: games excluded from the DAG until they can be validated
+/// - `invalid_games`: factory indices made permanently ineligible by invalid or untrusted ancestry
+/// - `adopted`: games from other creators the proposer treats as its own
 #[derive(Default)]
 struct ProposerState {
     anchor_game: Option<Game>,
@@ -358,56 +387,183 @@ struct ProposerState {
     canonical_head_sequence_number: Option<u64>,
     cursor: Cursor,
     games: HashMap<U256, Game>,
+    /// Games whose super-root data is unavailable or untrusted. Kept across
+    /// incremental syncs so descendants remain ineligible until validation completes.
+    pending_games: HashMap<U256, CompactGameSummary>,
     invalid_games: HashSet<U256>,
+    /// Addresses of games from creators we do not own that took the UUID of a create of ours.
+    /// The same UUID means the same parent, timestamp, and claim, so such a copy is the game we
+    /// planned and stands in for it. Rebuilt from the cache by [`Self::refresh_adoptions`].
+    adopted: HashSet<Address>,
 }
 
 impl ProposerState {
-    /// Returns all game indices reachable from `root_index`, including the root.
-    ///
-    /// If this becomes hot, consider maintaining an adjacency index
-    /// `parent -> Vec<child>`.
+    /// Returns all cached game indices reachable from `root_index`, including
+    /// the root, in O(number of cached games).
     fn descendants_of(&self, root_index: U256) -> HashSet<U256> {
-        let mut reachable: HashSet<U256> = HashSet::new();
-        let mut stack = vec![root_index];
-
-        while let Some(index) = stack.pop() {
-            if reachable.insert(index) {
-                stack.extend(
-                    self.games
-                        .values()
-                        .filter(|game| U256::from(game.parent_index) == index)
-                        .map(|game| game.index),
-                );
+        let mut children = HashMap::<U256, Vec<U256>>::new();
+        for game in self.games.values() {
+            if game.parent_index != u32::MAX {
+                children.entry(U256::from(game.parent_index)).or_default().push(game.index);
             }
         }
 
+        let mut reachable = HashSet::new();
+        let mut stack = vec![root_index];
+        while let Some(index) = stack.pop() {
+            if reachable.insert(index) &&
+                let Some(descendants) = children.remove(&index)
+            {
+                stack.extend(descendants);
+            }
+        }
         reachable
     }
 
-    /// Marks a game and every cached descendant as terminally invalid, removes
-    /// the subtree, and returns the removed game addresses.
+    /// Returns the cached subtree that is not protected by the registered anchor.
+    fn ineligible_subtree(&self, root_index: U256) -> HashSet<U256> {
+        let mut subtree = self.descendants_of(root_index);
+        if let Some(anchor_index) = self.anchor_game.as_ref().map(|game| game.index) &&
+            anchor_index != root_index &&
+            subtree.contains(&anchor_index)
+        {
+            let trusted_subtree = self.descendants_of(anchor_index);
+            subtree.retain(|index| !trusted_subtree.contains(index));
+        }
+        subtree
+    }
+
+    /// Marks a game and its untrusted cached subtree as permanently ineligible
+    /// and returns every affected cached game address. Cached records stay for
+    /// lifecycle work (resolution, closing, and bond claims) and leave the cache
+    /// through normal terminal eviction.
     #[must_use]
     fn invalidate_subtree(&mut self, root_index: U256) -> Vec<Address> {
-        let invalid_subtree = self.descendants_of(root_index);
+        let invalid_subtree = self.ineligible_subtree(root_index);
         self.invalid_games.extend(invalid_subtree.iter().copied());
         invalid_subtree
             .into_iter()
-            .filter_map(|index| {
-                tracing::info!(?index, "Removing invalid game from cache");
-                self.games.remove(&index).map(|game| game.address)
-            })
+            .filter_map(|index| self.games.get(&index).map(|game| game.address))
             .collect()
     }
 
-    /// Challenged, in-progress games as defense candidates, sorted by prove
-    /// deadline ascending (closest to expiring first). Ownership and
-    /// per-game dedup are applied by the defense scan.
-    fn challenged_candidates(&self) -> Vec<(U256, Address, u64, B256, Address)> {
+    /// Whether `game` and every known ancestor up to the registered anchor are free of pending
+    /// validation, registry disallowance, and terminal invalidity. A pending link below one that
+    /// resolved `DefenderWins` does not count: nothing below a won link can make it lose, and a
+    /// restarted node may lack the super-root data to validate old links.
+    fn ancestry_eligible(&self, game: &Game) -> bool {
+        let anchor_index = self.anchor_game.as_ref().map(|anchor| anchor.index);
+        if Some(game.index) == anchor_index {
+            return true;
+        }
+        if game.disallowed ||
+            self.invalid_games.contains(&game.index) ||
+            self.pending_games.contains_key(&game.index)
+        {
+            return false;
+        }
+        let mut below_won = game.status == GameStatus::DefenderWins;
+        let mut parent_index = game.parent_index;
+        while parent_index != u32::MAX {
+            let index = U256::from(parent_index);
+            if Some(index) == anchor_index {
+                return true;
+            }
+            if self.invalid_games.contains(&index) {
+                return false;
+            }
+            if self.pending_games.contains_key(&index) {
+                // Below a won link, a pending game ends the walk like a cache gap.
+                return below_won;
+            }
+            let Some(ancestor) = self.games.get(&index) else {
+                // Historical cache gaps fail open because discovery may stop before
+                // ancestors that predate the registered anchor's retention horizon.
+                return true;
+            };
+            if ancestor.disallowed {
+                return false;
+            }
+            below_won |= ancestor.status == GameStatus::DefenderWins;
+            // Factory indices are append-only, so ancestry must strictly decrease.
+            if ancestor.parent_index != u32::MAX && ancestor.parent_index >= parent_index {
+                return false;
+            }
+            parent_index = ancestor.parent_index;
+        }
+        true
+    }
+
+    /// The games a latest-block recheck must clear before `index` may be
+    /// extended from or proven: the game itself and every cached ancestor up to
+    /// (excluding) the registered anchor, nearest first. Returns `None` if a known
+    /// link is pending, unless it is below one that resolved `DefenderWins` (see
+    /// [`Self::ancestry_eligible`]), or malformed.
+    fn eligibility_chain(&self, index: U256) -> Option<Vec<(U256, Address, Address)>> {
+        let anchor_index = self.anchor_game.as_ref().map(|anchor| anchor.index);
+        let mut chain = Vec::new();
+        let mut below_won = false;
+        let mut current_index = index;
+        while Some(current_index) != anchor_index {
+            if self.pending_games.contains_key(&current_index) {
+                if below_won {
+                    break;
+                }
+                return None;
+            }
+            let Some(game) = self.games.get(&current_index) else {
+                break;
+            };
+            chain.push((game.index, game.address, game.anchor_state_registry));
+            if game.parent_index == u32::MAX {
+                break;
+            }
+            below_won |= game.status == GameStatus::DefenderWins;
+            let parent_index = U256::from(game.parent_index);
+            // Factory indices are append-only, so ancestry must strictly decrease.
+            if parent_index >= current_index {
+                return None;
+            }
+            current_index = parent_index;
+        }
+        Some(chain)
+    }
+
+    /// Whether a record must stay cached as ancestry: [`Self::has_child`], or it is ahead of the
+    /// registered anchor (it may become the anchor, or hold a UUID creation must walk past).
+    fn has_ancestry_dependent(&self, index: U256, pending_parents: &HashSet<U256>) -> bool {
+        let Some(game) = self.games.get(&index) else {
+            return false;
+        };
+        self.has_child(index, pending_parents) ||
+            self.anchor_game
+                .as_ref()
+                .is_none_or(|anchor| game.l2_sequence_number > anchor.l2_sequence_number)
+    }
+
+    /// Whether a cached game other than the anchor, or a pending game, names `index` as parent.
+    fn has_child(&self, index: U256, pending_parents: &HashSet<U256>) -> bool {
+        let anchor_index = self.anchor_game.as_ref().map(|anchor| anchor.index);
+        pending_parents.contains(&index) ||
+            self.games.values().any(|child| {
+                Some(child.index) != anchor_index && U256::from(child.parent_index) == index
+            })
+    }
+
+    /// Owned, challenged, in-progress games as defense candidates, sorted by prove deadline
+    /// ascending (closest to expiring first). Prestate and per-game dedup checks are applied by
+    /// the defense scan.
+    fn challenged_candidates(
+        &self,
+        owned_creators: &HashSet<Address>,
+    ) -> Vec<(U256, Address, u64, B256, Address)> {
         let mut candidates = self
             .games
             .values()
             .filter(|game| game.status == GameStatus::InProgress)
             .filter(|game| matches!(game.proposal_status, ProposalStatus::Challenged))
+            .filter(|game| self.is_owned(game, owned_creators))
+            .filter(|game| self.ancestry_eligible(game))
             .map(|game| {
                 (
                     game.index,
@@ -422,28 +578,91 @@ impl ProposerState {
         candidates
     }
 
-    /// Unchallenged, in-progress games as fast-finality candidates, sorted
-    /// by challenge deadline ascending (closest to expiring first). Creator,
-    /// ownership, standing, and per-game dedup checks are applied by the scan.
-    fn fast_finality_candidates(&self) -> Vec<(U256, Address, u64, B256, Address, Address)> {
+    /// Unchallenged, in-progress games of the signer's chain (created by `signer`, or adopted)
+    /// as fast-finality candidates, sorted by challenge deadline ascending (closest to expiring
+    /// first). Prestate, standing, and per-game dedup checks are applied by the scan.
+    fn fast_finality_candidates(
+        &self,
+        signer: Address,
+    ) -> Vec<(U256, Address, u64, B256, Address)> {
         let mut candidates = self
             .games
             .values()
             .filter(|game| game.status == GameStatus::InProgress)
             .filter(|game| matches!(game.proposal_status, ProposalStatus::Unchallenged))
+            .filter(|game| self.signer_chain(game, signer))
+            .filter(|game| self.ancestry_eligible(game))
             .map(|game| {
                 (
                     game.index,
                     game.address,
                     game.deadline,
                     game.absolute_prestate,
-                    game.creator,
                     game.anchor_state_registry,
                 )
             })
             .collect::<Vec<_>>();
-        candidates.sort_unstable_by_key(|(_, _, deadline, _, _, _)| *deadline);
+        candidates.sort_unstable_by_key(|(_, _, deadline, _, _)| *deadline);
         candidates
+    }
+
+    /// Whether `game` is ours to extend, defend, resolve, and close: its creator is in the
+    /// owned-creator set (the signer plus `OP_ZK_PROPOSER_OWNED_CREATORS`), or it is
+    /// [adopted](Self::adopted). Defense and fast finality also need its prestate known.
+    ///
+    /// Claims are not gated by ownership: they stay credit-driven for the signer on every cached
+    /// game. Validation and the refund of lost or invalid games use the creator alone.
+    fn is_owned(&self, game: &Game, owned_creators: &HashSet<Address>) -> bool {
+        owned_creators.contains(&game.creator) || self.adopted.contains(&game.address)
+    }
+
+    /// Whether fast finality may spend on `game`: created by `signer`, or adopted in place of a
+    /// signer game.
+    fn signer_chain(&self, game: &Game, signer: Address) -> bool {
+        game.creator == signer || self.adopted.contains(&game.address)
+    }
+
+    /// Records the game at `address` as adopted when it is a copy.
+    fn adopt(&mut self, address: Address, adoption: Adoption) {
+        if adoption == Adoption::Copy {
+            self.adopted.insert(address);
+        }
+    }
+
+    /// Adopts the foreign ancestors of every owned game, a listed creator's included, down to an
+    /// owned-creator game or, at or below the anchor, a settled one. Owned games' parents were
+    /// picked by our proposer under the signer or a listed creator, so after a restart this
+    /// re-adopts the copies adopted before it. Drops adoptions whose game left the cache, except
+    /// `guarded`, the creation guard's game, which a lagging pin may not have cached yet.
+    fn refresh_adoptions(&mut self, owned_creators: &HashSet<Address>, guarded: Address) {
+        self.adopted.retain(|address| {
+            *address == guarded || self.games.values().any(|game| game.address == *address)
+        });
+        let anchor_sequence_number = self.anchor_game.as_ref().map(|a| a.l2_sequence_number);
+        let mut parents = self
+            .games
+            .values()
+            .filter(|game| self.is_owned(game, owned_creators))
+            .map(|game| game.parent_index)
+            .collect::<Vec<_>>();
+        while let Some(parent_index) = parents.pop() {
+            if parent_index == u32::MAX {
+                continue;
+            }
+            let Some(parent) = self.games.get(&U256::from(parent_index)) else {
+                continue;
+            };
+            // An in-progress copy below an anchor on another branch can still lose and take our
+            // games with it.
+            let settled_below_anchor = parent.status != GameStatus::InProgress &&
+                anchor_sequence_number.is_some_and(|seq| parent.l2_sequence_number <= seq);
+            if settled_below_anchor || owned_creators.contains(&parent.creator) {
+                continue;
+            }
+            if self.adopted.insert(parent.address) {
+                parents.push(parent.parent_index);
+            }
+        }
     }
 
     /// Drops all cached state tied to the prior factory history and returns
@@ -454,67 +673,56 @@ impl ProposerState {
         self.canonical_head_index = None;
         self.cursor = Cursor::none();
         let removed_addresses = self.games.drain().map(|(_, game)| game.address).collect();
+        self.pending_games.clear();
         self.invalid_games.clear();
         removed_addresses
     }
 
-    /// Selects the canonical head: the highest-L2-timestamp game on the best valid chain.
-    ///
-    /// With no anchor, the head is simply the highest game in the cache. With an anchor, the head
-    /// is the highest descendant of the anchor, unless a higher chain branches off earlier
-    /// (genesis-rooted, or a lower parent index than the anchor head); that alternative chain is
-    /// then followed to its own tip.
-    fn select_canonical_head(&self) -> Option<Game> {
-        let Some(anchor_game) = self.anchor_game.as_ref() else {
-            return self.games.values().max_by_key(|g| g.l2_sequence_number).cloned();
-        };
-
-        let reachable = self.descendants_of(anchor_game.index);
-
-        // Best among the anchor's descendants.
-        let anchor_head = self
-            .games
-            .values()
-            .filter(|g| reachable.contains(&g.index))
-            .max_by_key(|g| g.l2_sequence_number)
-            .cloned();
-
-        // Override with a higher non-descendant chain that branches off earlier than the anchor
-        // head (genesis-rooted, or a lower parent index). Such a chain's root sits outside the
-        // anchor's subtree, so we follow each qualifying root to its own highest-block tip rather
-        // than stopping at the root; otherwise the head would pin to the root of a genesis-rooted
-        // catch-up chain and stall instead of tracking its tip.
-        let override_head = anchor_head.as_ref().and_then(|anchor| {
-            let roots: Vec<U256> = self
-                .games
-                .values()
-                .filter(|g| {
-                    !reachable.contains(&g.index) &&
-                        g.l2_sequence_number > anchor.l2_sequence_number &&
-                        (g.parent_index == u32::MAX || g.parent_index < anchor.parent_index)
-                })
-                .map(|g| g.index)
-                .collect();
-
-            roots
-                .into_iter()
-                .flat_map(|root| self.descendants_of(root))
-                .filter_map(|idx| self.games.get(&idx))
-                .max_by_key(|g| g.l2_sequence_number)
-                .cloned()
-        });
-
-        // Log when the head comes from a catch-up chain so operators can tell the proposer is
-        // recovering along a chain outside the anchor subtree.
-        if let Some(head) = override_head.as_ref() {
-            tracing::debug!(
-                head_index = %head.index,
-                head_l2_block = %head.l2_sequence_number,
-                "Canonical head selected from a catch-up chain outside the anchor subtree"
-            );
+    /// Whether every link from `game` down to the registered anchor (may be foreign), a root, or an
+    /// owned game that resolved `DefenderWins` is [owned](Self::is_owned). Nothing below a won
+    /// link can still lose. A missing parent fails closed.
+    fn owned_lineage(&self, game: &Game, owned_creators: &HashSet<Address>) -> bool {
+        let anchor_index = self.anchor_game.as_ref().map(|anchor| anchor.index);
+        let mut link = game;
+        loop {
+            if Some(link.index) == anchor_index {
+                return true;
+            }
+            if !self.is_owned(link, owned_creators) {
+                return false;
+            }
+            if link.parent_index == u32::MAX || link.status == GameStatus::DefenderWins {
+                return true;
+            }
+            let parent_index = U256::from(link.parent_index);
+            // Factory indices are append-only, so ancestry must strictly decrease.
+            if parent_index >= link.index {
+                return false;
+            }
+            let Some(parent) = self.games.get(&parent_index) else {
+                return false;
+            };
+            link = parent;
         }
+    }
 
-        override_head.or(anchor_head)
+    /// Selects the canonical head: the highest-sequence head candidate, or the anchor when there
+    /// is none.
+    ///
+    /// A candidate is ancestry-eligible, has an [owned lineage](Self::owned_lineage), and with
+    /// an anchor cached sits above the anchor's sequence number (the contract requires
+    /// `parent.seq > anchor.seq`). With no anchor cached, the lineage walk cannot stop at an
+    /// anchor, so only owned root chains count.
+    fn select_canonical_head(&self, owned_creators: &HashSet<Address>) -> Option<Game> {
+        let anchor_sequence_number = self.anchor_game.as_ref().map(|a| a.l2_sequence_number);
+        self.games
+            .values()
+            .filter(|game| anchor_sequence_number.is_none_or(|seq| game.l2_sequence_number > seq))
+            .filter(|game| self.ancestry_eligible(game))
+            .filter(|game| self.owned_lineage(game, owned_creators))
+            .max_by_key(|game| game.l2_sequence_number)
+            .or(self.anchor_game.as_ref())
+            .cloned()
     }
 }
 
@@ -540,22 +748,62 @@ struct InFlightCreation {
     parent_game_index: u32,
 }
 
+/// The game the creation guard waits for, and the factory uuid inputs that find it on L1.
+#[derive(Clone, Debug)]
+struct CreationGuard {
+    address: Address,
+    /// Creation holds at or below this sequence number while the guard is armed.
+    sequence_number: u64,
+    root_claim: B256,
+    extra_data: Vec<u8>,
+}
+
+/// What a usable game at the uuid of a create of ours is to the proposer
+/// ([`Proposer::uuid_occupant`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Adoption {
+    /// Created by an owned creator.
+    Owned,
+    /// Created by another address: a copy, [adopted](ProposerState::adopted) when the guard is
+    /// armed on it.
+    Copy,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClaimPreflightDecision {
     Submit,
+    Close,
     AlreadyClaimed,
     AwaitMaturity { withdrawal_timestamp: U256 },
 }
 
-fn classify_claim_preflight(preflight: &ClaimPreflight) -> ClaimPreflightDecision {
-    let (Ok(credit), Ok(withdrawal)) = (&preflight.credit, &preflight.withdrawal) else {
+fn classify_claim_preflight(
+    preflight: &ClaimPreflight,
+    refundable: bool,
+) -> ClaimPreflightDecision {
+    let (Ok(mode), Ok(credit), Ok(refund_credit), Ok(withdrawal)) = (
+        &preflight.bond_distribution_mode,
+        &preflight.credit,
+        &preflight.refund_mode_credit,
+        &preflight.withdrawal,
+    ) else {
         return ClaimPreflightDecision::Submit;
     };
-    if *credit != U256::ZERO {
+    let credit = if refundable && *mode == BondDistributionMode::Undecided {
+        *refund_credit
+    } else {
+        *credit
+    };
+    if credit != U256::ZERO {
         return ClaimPreflightDecision::Submit;
     }
     if withdrawal.amount == U256::ZERO {
-        return ClaimPreflightDecision::AlreadyClaimed;
+        // Nothing owed: `claimCredit` still closes an open game instead of reverting.
+        return if *mode == BondDistributionMode::Undecided {
+            ClaimPreflightDecision::Close
+        } else {
+            ClaimPreflightDecision::AlreadyClaimed
+        };
     }
     ClaimPreflightDecision::AwaitMaturity { withdrawal_timestamp: withdrawal.timestamp }
 }
@@ -573,25 +821,32 @@ struct GameSyncTarget {
     weth: Address,
     anchor_state_registry: Address,
     absolute_prestate: B256,
+    creator: Address,
+    /// [`ProposerState::is_owned`].
+    owned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 enum GameSyncFacts {
     InProgress {
         index: U256,
         lifecycle: GameLifecycle,
-        parent_resolved: bool,
-        owned: bool,
+        parent_status: GameStatus,
+        /// [Owned](ProposerState::is_owned) with a known prestate.
+        owned_provable: bool,
+        proposer_created: bool,
     },
-    DefenderWins {
+    /// A resolved game of either outcome, tracked until it is closed and our
+    /// credit is fully withdrawn.
+    Resolved {
         index: U256,
         game_address: Address,
         lifecycle: GameLifecycle,
         bond: BondState,
         canonical_head_index: Option<U256>,
-    },
-    ChallengerWins {
-        index: U256,
+        /// [`ProposerState::is_owned`].
+        owned: bool,
     },
 }
 
@@ -610,50 +865,104 @@ enum GameSyncAction {
         should_attempt_to_claim_bond: bool,
         retention: Option<GameSyncRetention>,
     },
-    Remove(U256),
-    RemoveSubtree(U256),
+    Remove {
+        index: U256,
+        lifecycle: GameLifecycle,
+        /// Whether a game ahead of the anchor stays cached as future ancestry (see
+        /// [`ProposerState::has_ancestry_dependent`]). False keeps it only for a cached child.
+        keep_ahead_of_anchor: bool,
+    },
 }
 
 fn classify_game_sync(
     facts: GameSyncFacts,
     now_ts: u64,
     anchor_address: Address,
+    disallowed: bool,
 ) -> Result<GameSyncAction> {
     match facts {
-        GameSyncFacts::InProgress { index, lifecycle, parent_resolved, owned } => {
-            let is_game_over = match lifecycle.proposal_status {
-                ProposalStatus::Unchallenged => now_ts > lifecycle.deadline,
+        GameSyncFacts::InProgress {
+            index,
+            lifecycle,
+            parent_status,
+            owned_provable,
+            proposer_created,
+        } => {
+            let (clock_expired_or_proven, winning) = match lifecycle.proposal_status {
+                ProposalStatus::Unchallenged => {
+                    let expired = now_ts > lifecycle.deadline;
+                    (expired, expired)
+                }
+                ProposalStatus::Challenged => (now_ts > lifecycle.deadline, false),
                 ProposalStatus::UnchallengedAndValidProofProvided |
-                ProposalStatus::ChallengedAndValidProofProvided => true,
-                ProposalStatus::Challenged | ProposalStatus::Resolved => false,
+                ProposalStatus::ChallengedAndValidProofProvided => (true, true),
+                ProposalStatus::Resolved => (false, false),
             };
+            // Resolvable once the parent is resolved: immediately under a losing
+            // parent, otherwise after the clock expires or a proof lands.
+            let resolvable = match parent_status {
+                GameStatus::ChallengerWins => true,
+                GameStatus::DefenderWins => clock_expired_or_proven,
+                GameStatus::InProgress => false,
+            };
+            // Resolve only when it unlocks a bond we track:
+            // - Owned winner: the parent won and this game won (unchallenged past its deadline, or
+            //   proven), and the game is ours with a known prestate, so its creator can claim.
+            // - Signer-created owned game: any resolvable outcome, so a lost game can be closed
+            //   (and refunded if disallowed before it closes).
+            // - Signer-created disallowed game: under any prestate, to recover its refund-mode
+            //   credit.
+            // A foreign game is never resolved by us, even a winner.
             Ok(GameSyncAction::Update {
                 index,
                 lifecycle,
-                should_attempt_to_resolve: parent_resolved && is_game_over && owned,
+                should_attempt_to_resolve: (parent_status == GameStatus::DefenderWins &&
+                    winning &&
+                    owned_provable) ||
+                    (proposer_created && (owned_provable || disallowed) && resolvable),
                 should_attempt_to_claim_bond: false,
                 retention: None,
             })
         }
-        GameSyncFacts::DefenderWins {
+        GameSyncFacts::Resolved {
             index,
             game_address,
             lifecycle,
             bond,
             canonical_head_index,
+            owned,
         } => {
+            // No close-only call is sent for a foreign non-anchor record; it leaves once the
+            // signer holds no credit in it. A won one stays while ahead of the anchor, unless it
+            // is in refund mode and can never become the anchor; a lost one only for a cached
+            // child.
+            if !owned &&
+                anchor_address != game_address &&
+                bond.claimable_credit(disallowed) == U256::ZERO &&
+                bond.withdrawal_amount == U256::ZERO
+            {
+                return Ok(GameSyncAction::Remove {
+                    index,
+                    lifecycle,
+                    keep_ahead_of_anchor: lifecycle.status != GameStatus::ChallengerWins &&
+                        bond.bond_distribution_mode != BondDistributionMode::Refund,
+                });
+            }
             let withdrawal_ts = bond.withdrawal_timestamp.try_into().unwrap_or(u64::MAX);
             let weth_delay = bond.delay.try_into().context("DelayedWETH delay exceeds u64")?;
             let bond_action = bond_claim_action(
                 lifecycle.is_finalized,
-                bond.credit,
+                bond.bond_distribution_mode != BondDistributionMode::Undecided,
+                bond.claimable_credit(disallowed),
                 bond.withdrawal_amount,
                 withdrawal_ts,
                 weth_delay,
                 now_ts,
             );
             let (should_attempt_to_claim_bond, retention) = match bond_action {
-                BondClaimAction::Unlock | BondClaimAction::Payout => (true, None),
+                BondClaimAction::Unlock | BondClaimAction::Close | BondClaimAction::Payout => {
+                    (true, None)
+                }
                 BondClaimAction::Wait => (false, None),
                 BondClaimAction::Done if canonical_head_index == Some(index) => {
                     (false, Some(GameSyncRetention::CanonicalHead))
@@ -661,7 +970,13 @@ fn classify_game_sync(
                 BondClaimAction::Done if anchor_address == game_address => {
                     (false, Some(GameSyncRetention::Anchor))
                 }
-                BondClaimAction::Done => return Ok(GameSyncAction::Remove(index)),
+                BondClaimAction::Done => {
+                    return Ok(GameSyncAction::Remove {
+                        index,
+                        lifecycle,
+                        keep_ahead_of_anchor: true,
+                    });
+                }
             };
             Ok(GameSyncAction::Update {
                 index,
@@ -671,9 +986,16 @@ fn classify_game_sync(
                 retention,
             })
         }
-        GameSyncFacts::ChallengerWins { index } => Ok(GameSyncAction::RemoveSubtree(index)),
     }
 }
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MissedDeadline {
+    game_address: Address,
+    is_defense: bool,
+    deadline: u64,
+}
+
 /// Core proposer service: syncs the on-chain game DAG, creates and defends games,
 /// resolves finished ones, and claims bonds.
 #[derive(Clone)]
@@ -693,32 +1015,25 @@ pub struct Proposer {
     /// Serialized transaction submission and receipt decoding.
     action_executor: Arc<dyn ActionExecutor>,
     /// Prestate program cache: loaded ELFs keyed by `absolutePrestate()`
-    /// hash, fetched from `KONA_SP1_PROPOSER_PRESTATES_URL` on demand (see [`PrestateCache`]).
+    /// hash, fetched from `OP_ZK_PROPOSER_PRESTATES_URL` on demand (see [`PrestateCache`]).
     pub prestates: Arc<PrestateCache>,
     tasks: Arc<tokio::sync::Mutex<TaskMap>>,
     next_task_id: Arc<AtomicU64>,
+    proof_retry_requested: Arc<AtomicBool>,
     state: Arc<RwLock<ProposerState>>,
-    /// Proposer identity for foreign-game filtering and hardfork safety.
+    /// Proposer identity for hardfork safety.
     pub identity: ProposerIdentity,
-    /// Full semantic observation from the last successful pinned sync.
-    last_successful_pinned_l1: Arc<RwLock<Option<crate::ports::L1BlockRef>>>,
-    /// Sequence number of the most recently created game. Used to prevent duplicate
-    /// game creation when the pinned sync cache lags behind the chain tip.
-    last_created_game_l2_sequence_number: Arc<AtomicU64>,
-    /// Address of the most recently created game. Used to precisely identify
-    /// the guarded game for `ChallengerWins` subtree removal.
-    last_created_game_address: Arc<tokio::sync::Mutex<Address>>,
+    /// Creators whose games this proposer owns: the signer plus
+    /// `OP_ZK_PROPOSER_OWNED_CREATORS`.
+    owned_creators: Arc<HashSet<Address>>,
+    /// Pinned L1 block and ancestry policy from the last successful full sync.
+    last_successful_sync: Arc<RwLock<Option<LastSuccessfulSync>>>,
+    /// The game the creation guard waits for; matched by address on subtree removal and reorg.
+    /// It holds creation while the pinned sync cache lags behind our latest create.
+    creation_guard: Arc<tokio::sync::Mutex<Option<CreationGuard>>>,
     /// Exact bytes of a create whose confirmation timed out and whose fate
     /// is unknown (see [`InFlightCreation`]).
     in_flight_creation: Arc<tokio::sync::Mutex<Option<InFlightCreation>>>,
-    /// Games seen on-chain whose super-root data is not yet obtainable from
-    /// this node - the timestamp is not yet safe, or the query failed
-    /// (including permanently, e.g. timestamps predating the node's recorded
-    /// safe history) - and our own games whose claim contradicts the current
-    /// supernode answer. Excluded from the DAG (and parent eligibility) but
-    /// re-validated each sync - unlike terminal invalidity, pending games
-    /// must not be dropped by the cursor (see `fetch_game`).
-    pending_games: Arc<RwLock<HashMap<U256, CompactGameSummary>>>,
     /// The registered game args' `maxProveDuration`, read once during
     /// `try_init`. Used for the deadline-approaching warning tier only;
     /// per-game deadlines come from `claimData` each sync.
@@ -733,6 +1048,9 @@ pub struct Proposer {
     /// by the proving scans without re-fetching their spans. In-memory
     /// only: a restart re-evaluates (upstream-parity statelessness).
     undefendable: Arc<Mutex<HashSet<Address>>>,
+    /// Process-local misses, retained until the game leaves the cache. A restart can count an
+    /// expired window again; windows that open and close between observations are not counted.
+    missed_deadlines: Arc<Mutex<HashSet<MissedDeadline>>>,
 }
 
 impl std::fmt::Debug for Proposer {
@@ -770,18 +1088,30 @@ impl Proposer {
         let proposer_address = signer.address();
         let superroot_source =
             Arc::new(ProductionSuperRootSource::new(SuperrootClient::new(&config.superroot_rpcs)?));
+        let l2 = Arc::new(ProductionL2BlockSource::connect(&config.l2_rpcs).await?);
+        if let Some(data_dir) = &config.data_dir {
+            prepare_data_dir(data_dir)?;
+        }
         let proof_engine = Arc::new(ProductionProofEngine::new(
             proof_provider,
             host_inputs,
             config.range_split_count,
             config.max_concurrent_range_proofs,
+            l2,
+            LogProofSettings {
+                path: config.log_path,
+                range_gas_limit: config.proof_provider_config.range_gas_limit,
+                log_gas_limit: config.proof_provider_config.log_gas_limit,
+                max_stdin_bytes: config.max_stdin_bytes,
+                data_dir: config.data_dir.clone(),
+                testing_max_range_chains: config.testing_max_range_chains,
+            },
         ));
         let action_executor = Arc::new(ProductionActionExecutor::new(
             signer,
             l1_provider,
             factory,
-            config.l1_rpc.clone(),
-            config.tx_confirmation_timeout,
+            Duration::from_secs(config.tx_confirmation_timeout),
             Self::fee_caps_for(&config),
         ));
         Self::new_with_dependencies(
@@ -811,6 +1141,15 @@ impl Proposer {
     ) -> Result<Self> {
         let identity = ProposerIdentity::new();
         identity.log_startup_info(&config.prestates_url);
+        if config.owned_creators.contains(&proposer_address) {
+            tracing::warn!(
+                %proposer_address,
+                "OP_ZK_PROPOSER_OWNED_CREATORS lists the signer, which is always owned; list the rotated-out signer instead"
+            );
+        }
+        let mut owned_creators = HashSet::from([proposer_address]);
+        owned_creators.extend(config.owned_creators.iter().copied());
+        tracing::info!(?owned_creators, "Owning games from these creators");
 
         Ok(Self {
             config,
@@ -823,17 +1162,60 @@ impl Proposer {
             prestates,
             tasks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_task_id: Arc::new(AtomicU64::new(1)),
+            proof_retry_requested: Arc::new(AtomicBool::new(false)),
             state: Arc::new(RwLock::new(ProposerState::default())),
             identity,
-            last_successful_pinned_l1: Arc::new(RwLock::new(None)),
-            last_created_game_l2_sequence_number: Arc::new(AtomicU64::new(0)),
-            last_created_game_address: Arc::new(tokio::sync::Mutex::new(Address::ZERO)),
+            owned_creators: Arc::new(owned_creators),
+            last_successful_sync: Arc::new(RwLock::new(None)),
+            creation_guard: Arc::new(tokio::sync::Mutex::new(None)),
             in_flight_creation: Arc::new(tokio::sync::Mutex::new(None)),
-            pending_games: Arc::new(RwLock::new(HashMap::new())),
             max_prove_duration: Arc::new(OnceCell::new()),
             max_challenge_duration: Arc::new(OnceCell::new()),
             undefendable: Arc::new(Mutex::new(HashSet::new())),
+            missed_deadlines: Arc::new(Mutex::new(HashSet::new())),
         })
+    }
+
+    /// Registers process-wide SIGUSR1 recovery. Call before advertising readiness.
+    #[cfg(unix)]
+    pub fn install_proof_retry_signal(self: &Arc<Self>) -> Result<()> {
+        let mut signal =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+                .context("register SIGUSR1 proof retry handler")?;
+        let proposer = Arc::clone(self);
+        tokio::spawn(async move {
+            while signal.recv().await.is_some() {
+                proposer.proof_retry_requested.store(true, Ordering::Relaxed);
+            }
+        });
+        Ok(())
+    }
+
+    async fn retry_terminal_proofs(&self) {
+        let active_games: HashSet<_> = self
+            .tasks
+            .lock()
+            .await
+            .values()
+            .filter_map(|(_, operation)| match operation.deduplication_key() {
+                TaskDeduplicationKey::Proving(address) => Some(address),
+                _ => None,
+            })
+            .collect();
+        let mut reset_games = Vec::new();
+        let mut busy_games = Vec::new();
+        for game in self.state.read().await.games.values() {
+            if active_games.contains(&game.address) {
+                busy_games.push(game.address);
+                continue;
+            }
+            let requests = self.proof_engine.retry_terminal_requests(game.address);
+            if requests > 0 {
+                reset_games.push(game.address);
+                tracing::info!(game_address = %game.address, requests, "Reset terminal proof requests");
+            }
+        }
+        tracing::info!(?reset_games, ?busy_games, "Processed terminal proof retry");
     }
 
     /// Runs the proposer indefinitely.
@@ -857,10 +1239,26 @@ impl Proposer {
 
     /// Runs one no-sleep proposer cycle.
     pub(crate) async fn cycle(&self) -> Result<CycleResult> {
-        let sync_disposition = self.sync_state().await?;
+        let sync_outcome = self.sync_state().await.inspect_err(|_| {
+            ProposerGauge::DefenseDeadlineRemainingSeconds.set(f64::NAN);
+        })?;
+        if sync_outcome.ancestry_decision == AncestryDecision::Blocked ||
+            matches!(
+                sync_outcome.disposition,
+                SyncDisposition::ConfirmedHeadRegressed { .. } |
+                    SyncDisposition::ConfirmedBlockUnavailable
+            )
+        {
+            ProposerGauge::DefenseDeadlineRemainingSeconds.set(f64::NAN);
+        }
         let completions = self.reap_completed_tasks().await;
-        let planned = self.determine_pending_operations().await;
-        let snapshot = self.cycle_snapshot(sync_disposition).await;
+        if sync_outcome.ancestry_decision != AncestryDecision::Blocked &&
+            self.proof_retry_requested.swap(false, Ordering::Relaxed)
+        {
+            self.retry_terminal_proofs().await;
+        }
+        let planned = self.determine_pending_operations(sync_outcome.ancestry_decision).await;
+        let snapshot = self.cycle_snapshot(sync_outcome.disposition).await;
         let scheduled = self.spawn_planned_operations(planned).await;
         Ok(CycleResult { snapshot, completions, scheduled })
     }
@@ -907,7 +1305,7 @@ impl Proposer {
         let game_args = self.l1_view.registered_game_args(BlockId::latest()).await?;
         if !self.prestates.ensure_loaded(game_args.absolute_prestate).await {
             // Not fatal: creation stays paused until the artifacts appear
-            // under KONA_SP1_PROPOSER_PRESTATES_URL (PrestateCache::ensure_loaded logged why).
+            // under OP_ZK_PROPOSER_PRESTATES_URL (PrestateCache::ensure_loaded logged why).
             tracing::warn!(
                 registered = %game_args.absolute_prestate,
                 "registered prestate programs unavailable; creation will pause"
@@ -921,23 +1319,128 @@ impl Proposer {
         let _ = self.max_prove_duration.set(game_args.max_prove_duration);
         let _ = self.max_challenge_duration.set(game_args.max_challenge_duration);
 
-        // Fetch and validate the anchor root from the currently registered registry.
-        let anchor =
-            self.l1_view.anchor_root(game_args.anchor_state_registry, BlockId::latest()).await?;
-        anyhow::ensure!(
-            anchor.root != B256::ZERO,
-            "anchor state registry has no anchor root (game creation would revert)"
-        );
-        anchor.sequence_number.try_into().context("anchor sequence number exceeds u64")
+        self.validated_anchor_timestamp().await
+    }
+
+    /// Whether proofs from the linked sp1-sdk verify on the raw SP1 verifier behind `adapter`.
+    /// SP1 proofs carry the SDK circuit's selector, so a verifier for another circuit
+    /// rejects every proof after the proving spend; callers skip the action instead. Mock
+    /// mode only logs the hash: `MockSP1Verifier` accepts any bytes, and the read still
+    /// proves the adapter wiring. Read failures propagate like any other L1 read.
+    async fn verifier_compatible(&self, adapter: Address) -> Result<bool> {
+        let actual = self.l1_view.verifier_hash(adapter).await?;
+        if !self.config.proof_provider.proves_with_sp1() {
+            tracing::debug!(%adapter, verifier_hash = %actual, "skipping SP1 verifier hash check in mock mode");
+            return Ok(true);
+        }
+        Ok(check_verifier_hash(adapter, actual)
+            .inspect_err(|mismatch| {
+                tracing::error!(
+                    %adapter,
+                    expected = %mismatch.expected,
+                    actual = %mismatch.actual,
+                    circuit = mismatch.circuit,
+                    "on-chain SP1 verifier rejects proofs from the linked sp1-sdk; re-pin the verifier or the SDK"
+                );
+            })
+            .is_ok())
+    }
+
+    /// Return the timestamp only when the anchor matches a trusted supernode root.
+    /// Registry and anchor reads share one L1 block hash; the supernode lookup uses
+    /// the exact anchor timestamp. Failures log diagnostics and remain retryable.
+    async fn validated_anchor_timestamp(&self) -> Result<u64> {
+        let head = self
+            .l1_view
+            .latest_head()
+            .await
+            .and_then(|head| head.context("latest L1 block unavailable"))
+            .inspect_err(|error| {
+                tracing::warn!(%error, "cannot observe anchor L1 block");
+            })?;
+        let block = BlockId::hash(head.hash);
+        let args = self.l1_view.registered_game_args(block).await.inspect_err(|error| {
+            tracing::warn!(l1_block = ?head, %error, "cannot resolve anchor registry");
+        })?;
+        let registry = args.anchor_state_registry;
+        let anchor = self.l1_view.anchor_root(registry, block).await.inspect_err(|error| {
+            tracing::warn!(%registry, l1_block = ?head, %error, "cannot read anchor root");
+        })?;
+        if anchor.root == B256::ZERO {
+            tracing::error!(
+                %registry,
+                l1_block = ?head,
+                anchor_root = %anchor.root,
+                sequence_number = %anchor.sequence_number,
+                "anchor root is zero"
+            );
+            bail!("anchor validation: zero root");
+        }
+        let timestamp: u64 = anchor.sequence_number.try_into().map_err(|error| {
+            tracing::error!(
+                %registry,
+                l1_block = ?head,
+                anchor_root = %anchor.root,
+                sequence_number = %anchor.sequence_number,
+                %error,
+                "anchor sequence number exceeds u64"
+            );
+            anyhow::anyhow!("anchor validation: timestamp exceeds u64")
+        })?;
+        let canonical =
+            self.superroot_source.super_root_at_timestamp(timestamp).await.inspect_err(
+                |error| {
+                    tracing::warn!(
+                        %registry,
+                        l1_block = ?head,
+                        anchor_root = %anchor.root,
+                        timestamp,
+                        %error,
+                        "canonical anchor root unavailable"
+                    );
+                },
+            )?;
+        let Some(root) = canonical.root else {
+            tracing::warn!(
+                %registry,
+                l1_block = ?head,
+                anchor_root = %anchor.root,
+                timestamp,
+                "canonical anchor root missing"
+            );
+            bail!("anchor validation: canonical root missing");
+        };
+        if !response_trusted(&canonical.response) {
+            tracing::warn!(
+                %registry,
+                l1_block = ?head,
+                anchor_root = %anchor.root,
+                timestamp,
+                "canonical anchor root is not yet trusted"
+            );
+            bail!("anchor validation: canonical root untrusted");
+        }
+        if root.super_root != anchor.root {
+            tracing::error!(
+                %registry,
+                l1_block = ?head,
+                anchor_root = %anchor.root,
+                expected_root = %root.super_root,
+                timestamp,
+                "anchor root disagrees with canonical super root"
+            );
+            bail!("anchor validation: root mismatch");
+        }
+        Ok(timestamp)
     }
 
     /// Synchronizes the proposer's cached view of the dispute-game tree with the on-chain state.
     ///
     /// Steps run in order:
-    /// 1. `sync_games` pulls newly created games and refreshes cached metadata.
-    /// 2. `sync_anchor_game` aligns the cached anchor pointer with the registry contract.
-    /// 3. `compute_canonical_head` recomputes the head game used for proposal selection.
-    pub(crate) async fn sync_state(&self) -> Result<SyncDisposition> {
+    /// 1. `sync_games` discovers games, installs the registered anchor trust boundary, then prunes
+    ///    and refreshes cached metadata.
+    /// 2. `compute_canonical_head` recomputes the head game used for proposal selection.
+    pub(crate) async fn sync_state(&self) -> Result<StateSyncOutcome> {
         // Pin one L1 block for the entire sync cycle so every state read sees a consistent
         // snapshot. Without this, load-balanced RPCs or a reorg can make related reads resolve
         // against different L1 states (e.g. credit vs anchorGame).
@@ -952,24 +1455,32 @@ impl Proposer {
         // A lower confirmed number indicates backend regression from a load-balanced RPC, or a
         // deep L1 reorg past `sync_l1_confirmations`. This case is logged at WARN; equality stays
         // at DEBUG since it is the normal "L1 hasn't ticked" path.
-        let previous_pin = *self.last_successful_pinned_l1.read().await;
-        if let Some(previous_pin) = previous_pin.filter(|pin| confirmed_number <= pin.number) {
-            if confirmed_number < previous_pin.number {
+        let previous_sync = *self.last_successful_sync.read().await;
+        if let Some(previous_sync) =
+            previous_sync.filter(|sync| confirmed_number <= sync.pinned_l1.number)
+        {
+            if confirmed_number < previous_sync.pinned_l1.number {
                 tracing::warn!(
                     confirmed_number,
-                    last_synced = previous_pin.number,
+                    last_synced = previous_sync.pinned_l1.number,
                     "L1 confirmed head moved backwards (backend regression or deep reorg), skipping sync"
                 );
-                return Ok(SyncDisposition::ConfirmedHeadRegressed {
-                    observed_number: confirmed_number,
+                return Ok(StateSyncOutcome {
+                    disposition: SyncDisposition::ConfirmedHeadRegressed {
+                        observed_number: confirmed_number,
+                    },
+                    ancestry_decision: previous_sync.ancestry_decision,
                 });
             }
             tracing::debug!(
                 confirmed_number,
-                last_synced = previous_pin.number,
+                last_synced = previous_sync.pinned_l1.number,
                 "L1 head unchanged, skipping sync"
             );
-            return Ok(SyncDisposition::UnchangedConfirmedHead);
+            return Ok(StateSyncOutcome {
+                disposition: SyncDisposition::UnchangedConfirmedHead,
+                ancestry_decision: previous_sync.ancestry_decision,
+            });
         }
 
         // When no confirmation offset, use the latest block directly (single RPC response).
@@ -985,87 +1496,207 @@ impl Proposer {
                         confirmed_number,
                         "Confirmed block not available on this backend, skipping sync cycle"
                     );
-                    return Ok(SyncDisposition::ConfirmedBlockUnavailable);
+                    return Ok(StateSyncOutcome {
+                        disposition: SyncDisposition::ConfirmedBlockUnavailable,
+                        ancestry_decision: previous_sync
+                            .map_or(AncestryDecision::Blocked, |sync| sync.ancestry_decision),
+                    });
                 }
             }
         };
         let pinned_block = BlockId::hash(pinned_l1.hash);
         let pinned_timestamp = pinned_l1.timestamp;
 
-        // Pull new games and synchronize cached game statuses.
-        self.sync_games(pinned_block, pinned_timestamp).await?;
+        // Pull new games, install the registered anchor, and synchronize cached game statuses.
+        let ancestry_decision = self.sync_games(pinned_block, pinned_timestamp).await?;
 
-        // Align anchor information after the cached game statuses have been synchronized.
-        self.sync_anchor_game(pinned_block).await?;
-
-        // With the cached game statuses and anchor synchronized, recompute the canonical head.
+        // With the cached games and anchor synchronized, recompute the canonical head.
         self.compute_canonical_head().await;
 
-        *self.last_successful_pinned_l1.write().await = Some(pinned_l1);
+        *self.last_successful_sync.write().await =
+            Some(LastSuccessfulSync { pinned_l1, ancestry_decision });
 
-        Ok(SyncDisposition::Advanced)
+        Ok(StateSyncOutcome { disposition: SyncDisposition::Advanced, ancestry_decision })
     }
 
     /// Synchronizes the game cache.
     ///
     /// 1. Discover new games: walk the factory backwards from the latest game to the cursor,
     ///    classifying each as valid / unsupported / invalid / pending, and stopping early once past
-    ///    the anchor's deadline-lag cutoff. A fetch failure aborts the sync cycle (the cursor is
-    ///    not advanced, so the range is re-walked next cycle).
-    /// 2. Remove invalid games and their subtrees.
-    /// 3. Re-validate pending games (timestamps not yet safe from this node's view, unavailable
-    ///    super-root data, or an own-game claim mismatch); entries still pending past the anchor's
-    ///    deadline-lag cutoff are evicted.
-    /// 4. Synchronize the status of all cached games and apply actions: mark own games for
-    ///    resolution (parent resolved in the defender's favor, game over), mark `DefenderWins`
-    ///    games for bond claiming (finalized with credit, or a matured withdrawal), remove finished
-    ///    games (keeping the anchor and the canonical head), and remove the entire subtree of a
-    ///    `ChallengerWins` game (resetting the duplicate-creation guard when the tracked game is
-    ///    inside it). Per-game read failures skip only that game for the cycle.
-    pub async fn sync_games(&self, pinned_block: BlockId, pinned_timestamp: u64) -> Result<()> {
+    ///    the anchor's deadline-lag cutoff. Games from creators this proposer does not own (other
+    ///    than the registered anchor) are cached as trust-free records without validation. A fetch
+    ///    failure aborts the sync cycle (the cursor is not advanced, so the range is re-walked next
+    ///    cycle). If the registered anchor is still missing after pending-game revalidation, read
+    ///    its type directly. An unsupported anchor permits only root creation and per-game proving;
+    ///    a supported missing anchor triggers one cache reset and rescan, failing the sync if it
+    ///    remains absent.
+    /// 2. Tombstone invalid games and their cached subtrees; cached records stay for lifecycle work
+    ///    but cannot be extended or proven. Invalid games created by this proposer are kept.
+    /// 3. Re-validate pending games of owned creators (timestamps not yet safe from this node's
+    ///    view, unavailable super-root data, or an untrusted root mismatch or past-l1Head
+    ///    requirement); entries still pending past the anchor's deadline-lag cutoff are tombstoned
+    ///    unless owned with a known prestate. Cached descendants remain available for lifecycle
+    ///    work but cannot be extended or proven. A read failure while revalidating the registered
+    ///    anchor aborts the cycle without clearing the pending entry or cache.
+    /// 4. Adopt the foreign parents of owned games ([`ProposerState::refresh_adoptions`]), then
+    ///    synchronize cached game lifecycle and non-anchor own-registry standing. Records we do not
+    ///    own get lifecycle-only polls (no standing, parent, or prestate read). Apply actions: mark
+    ///    owned winners and resolvable proposer-created games (owned or disallowed) for resolution,
+    ///    tombstone the cached subtree below a newly lost game, claim normal or refund-mode credit
+    ///    on any game, mark finalized open owned games and the anchor for `claimCredit` to close
+    ///    them, and remove closed, fully claimed games (keeping the anchor and canonical head) and
+    ///    foreign records the signer holds no credit in (a normal-mode winner only once the anchor
+    ///    passes it). Per-game read failures skip only that game for the cycle.
+    async fn sync_games(
+        &self,
+        pinned_block: BlockId,
+        pinned_timestamp: u64,
+    ) -> Result<AncestryDecision> {
         let pinned_latest_index = self.l1_view.latest_game_index(pinned_block).await?;
         ProposerGauge::FactoryLatestGameIndex
             .set(pinned_latest_index.map_or(-1.0, |i| i.to::<u64>() as f64));
 
-        let Some(latest_index) = pinned_latest_index else {
-            let removed_addresses = self.state.write().await.reset_factory_cache();
+        let Some(latest_factory_index) = pinned_latest_index else {
+            let (removed_addresses, had_confirmed_factory_history) = {
+                let mut state = self.state.write().await;
+                // A first created game can exist at latest while a lagged confirmed pin still has
+                // no entries. Only a concrete cursor proves confirmed history later disappeared.
+                let had_confirmed_factory_history = state.cursor.index().is_some();
+                (state.reset_factory_cache(), had_confirmed_factory_history)
+            };
             for address in removed_addresses {
                 self.proof_engine.clear(address);
             }
-            self.pending_games.write().await.clear();
+            if had_confirmed_factory_history {
+                self.reset_creation_guard(None, "confirmed factory history became empty").await;
+            }
             ProposerGauge::SyncCursor.set(-1.0);
-            return Ok(());
+            self.missed_deadlines.lock().await.clear();
+            ProposerGauge::DefenseDeadlineRemainingSeconds.set(f64::INFINITY);
+            return Ok(AncestryDecision::Allowed);
         };
-        let latest_index = Cursor::from(latest_index);
+        let latest_index = Cursor::from(latest_factory_index);
         let anchor_address = self.l1_view.registered_anchor_game(pinned_block).await?;
+        let mut rescanned = false;
+        let ancestry_decision = loop {
+            let discovery =
+                self.discover_new_games(latest_index.clone(), anchor_address, pinned_block).await?;
+            ProposerGauge::SyncCursor
+                .set(latest_index.index().map_or(-1.0, |i| i.to::<u64>() as f64));
+            // Install the trust boundary before pruning invalid ancestors. On a cold
+            // start, discovery has only just populated the registered anchor record.
+            self.sync_anchor_game(anchor_address).await;
+            self.prune_invalid_games(discovery.invalid_game_ids).await;
+            self.revalidate_pending_games(
+                &discovery.newly_pending,
+                discovery.anchor_deadline,
+                anchor_address,
+                pinned_block,
+            )
+            .await?;
+            // Re-read the anchor pointer because pending revalidation may have promoted the
+            // registered anchor that discovery could not install on the first pass.
+            self.sync_anchor_game(anchor_address).await;
 
-        let discovery =
-            self.discover_new_games(latest_index.clone(), anchor_address, pinned_block).await?;
-        ProposerGauge::SyncCursor.set(latest_index.index().map_or(-1.0, |i| i.to::<u64>() as f64));
+            let anchor_missing = anchor_address != Address::ZERO &&
+                self.state.read().await.anchor_game.as_ref().map(|game| game.address) !=
+                    Some(anchor_address);
+            if !anchor_missing {
+                break AncestryDecision::Allowed;
+            }
+            if rescanned {
+                bail!("registered anchor remained unavailable after factory rediscovery");
+            }
+            if self.l1_view.game_type(anchor_address, pinned_block).await? != ZK_GAME_TYPE {
+                tracing::warn!(
+                    ?anchor_address,
+                    "Registered anchor has an unsupported game type; allowing roots and defense"
+                );
+                break AncestryDecision::UnsupportedAnchor;
+            }
 
-        self.prune_invalid_games(discovery.invalid_game_ids).await;
-        self.revalidate_pending_games(
-            &discovery.newly_pending,
-            discovery.anchor_deadline,
-            pinned_block,
-        )
-        .await;
+            tracing::warn!(
+                ?anchor_address,
+                "Registered anchor missing from cache; resetting factory discovery"
+            );
+            let removed_addresses = self.state.write().await.reset_factory_cache();
+            self.reset_creation_guard_for_removed_games(
+                &removed_addresses,
+                "registered anchor missing from cache",
+            )
+            .await;
+            for address in removed_addresses {
+                self.proof_engine.clear(address);
+            }
+            rescanned = true;
+        };
 
+        {
+            // Under the state lock, so a guard armed on a new adoption is seen with it.
+            let mut state = self.state.write().await;
+            let guarded = self
+                .creation_guard
+                .lock()
+                .await
+                .as_ref()
+                .map_or(Address::ZERO, |guard| guard.address);
+            state.refresh_adoptions(&self.owned_creators, guarded);
+        }
         let (targets, known_prestates) = self.game_sync_targets().await;
         if targets.is_empty() {
-            return Ok(());
+            self.record_deadline_metrics(pinned_timestamp, &[], true).await;
+            return Ok(ancestry_decision);
         }
+        let anchor_index = self.state.read().await.anchor_game.as_ref().map(|game| game.index);
 
+        let mut standings = Vec::with_capacity(targets.len());
         let mut actions = Vec::with_capacity(targets.len());
+        let mut observed_indices = Vec::with_capacity(targets.len());
+        let mut complete = true;
         for target in targets {
+            let lifecycle_only = Some(target.index) != anchor_index && !target.owned;
             let index = target.index;
-            let action = self
-                .observe_game_sync(target, &known_prestates, pinned_block)
-                .await
-                .and_then(|facts| classify_game_sync(facts, pinned_timestamp, anchor_address));
-            match action {
-                Ok(action) => actions.push(action),
+            let lifecycle =
+                self.observe_game_sync(target, &known_prestates, lifecycle_only, pinned_block);
+            let standing = async {
+                if Some(index) == anchor_index {
+                    Ok(Some(false))
+                } else if lifecycle_only {
+                    Ok(None)
+                } else {
+                    self.l1_view
+                        .game_standing(target.address, target.anchor_state_registry, pinned_block)
+                        .await
+                        .map(|standing| Some(standing.disallowed()))
+                }
+            };
+            let (lifecycle, standing) = tokio::join!(lifecycle, standing);
+            let disallowed = match standing {
+                Ok(Some(disallowed)) => {
+                    standings.push((index, disallowed));
+                    disallowed
+                }
+                Ok(None) => false,
                 Err(error) => {
+                    complete = false;
+                    tracing::warn!(
+                        game_index = %index,
+                        error = %error,
+                        "Game standing sync failed; skipping this game for this cycle"
+                    );
+                    ProposerGauge::GameSyncError.increment(1.0);
+                    continue;
+                }
+            };
+            match lifecycle.and_then(|facts| {
+                classify_game_sync(facts, pinned_timestamp, anchor_address, disallowed)
+            }) {
+                Ok(action) => {
+                    observed_indices.push(index);
+                    actions.push(action);
+                }
+                Err(error) => {
+                    complete = false;
                     tracing::warn!(
                         game_index = %index,
                         error = %error,
@@ -1075,9 +1706,10 @@ impl Proposer {
                 }
             }
         }
-        self.apply_game_sync_actions(actions).await;
+        self.apply_game_sync_actions(standings, actions).await;
+        self.record_deadline_metrics(pinned_timestamp, &observed_indices, complete).await;
 
-        Ok(())
+        Ok(ancestry_decision)
     }
 
     /// Walks new factory entries and advances the cursor only when no fetch fails.
@@ -1105,7 +1737,7 @@ impl Proposer {
             for address in removed_addresses {
                 self.proof_engine.clear(address);
             }
-            self.pending_games.write().await.clear();
+            self.reset_creation_guard(None, "factory history was replaced").await;
         }
 
         let mut index = latest_index.clone();
@@ -1114,7 +1746,7 @@ impl Proposer {
         let mut newly_pending = Vec::new();
         while index != cursor {
             let i = index.index().expect("must have an index here");
-            let fetch_result = match self.fetch_game(i, pinned_block).await {
+            let fetch_result = match self.fetch_game(i, anchor_address, pinned_block).await {
                 Ok(result) => result,
                 Err(error) => {
                     tracing::warn!(
@@ -1133,7 +1765,11 @@ impl Proposer {
                         anchor_deadline = Some(deadline);
                     }
                     if let Some(anchor_d) = anchor_deadline &&
-                        beyond_deadline_lag(anchor_d, deadline)
+                        beyond_deadline_lag(
+                            anchor_d,
+                            deadline,
+                            self.config.max_game_deadline_lag,
+                        )
                     {
                         tracing::debug!(
                             game_index = %index,
@@ -1145,11 +1781,8 @@ impl Proposer {
                         break;
                     }
                 }
-                GameFetchResult::UnsupportedType { game_address } => {
-                    if game_address == anchor_address {
-                        break;
-                    }
-                }
+                GameFetchResult::UnsupportedType { .. } |
+                GameFetchResult::LifecycleOnly { .. } |
                 GameFetchResult::AlreadyExists => {}
                 GameFetchResult::InvalidGame { index } => {
                     invalid_game_ids.push(index);
@@ -1182,18 +1815,168 @@ impl Proposer {
             return;
         }
         let mut state = self.state.write().await;
-        let mut removed_addresses = Vec::new();
+        let mut blocked_addresses = Vec::new();
         for index in invalid_game_ids {
-            tracing::warn!(
-                game_index = %index,
-                "Removing invalid game and its subtree from cache"
-            );
-            removed_addresses.extend(state.invalidate_subtree(index));
+            tracing::warn!(game_index = %index, "Tombstoning invalid game and its cached subtree");
+            blocked_addresses.extend(state.invalidate_subtree(index));
         }
+        self.reset_creation_guard_for_removed_games(
+            &blocked_addresses,
+            "tracked game was blocked by an invalid ancestor",
+        )
+        .await;
         drop(state);
-        for address in removed_addresses {
+        for address in blocked_addresses {
             self.proof_engine.clear(address);
         }
+    }
+
+    async fn reset_creation_guard(&self, expected: Option<Address>, reason: &'static str) {
+        let mut guard = self.creation_guard.lock().await;
+        let Some(current) = guard.as_ref() else {
+            return;
+        };
+        if expected.is_some_and(|address| address != current.address) {
+            return;
+        }
+
+        self.clear_creation_guard_locked(&mut guard, reason);
+    }
+
+    async fn reset_creation_guard_for_removed_games(
+        &self,
+        removed_addresses: &[Address],
+        reason: &'static str,
+    ) {
+        let mut guard = self.creation_guard.lock().await;
+        if !guard.as_ref().is_some_and(|current| removed_addresses.contains(&current.address)) {
+            return;
+        }
+
+        self.clear_creation_guard_locked(&mut guard, reason);
+    }
+
+    fn clear_creation_guard_locked(&self, guard: &mut Option<CreationGuard>, reason: &'static str) {
+        if let Some(cleared) = guard.take() {
+            tracing::info!(cleared_address = ?cleared.address, reason, "Reset creation guard");
+        }
+    }
+
+    fn clear_creation_guard_if_blocked(
+        &self,
+        state: &ProposerState,
+        guard: &mut Option<CreationGuard>,
+        reason: &'static str,
+    ) {
+        let Some(current) = guard.as_ref() else {
+            return;
+        };
+        let blocked = state
+            .games
+            .values()
+            .find(|game| game.address == current.address)
+            .is_some_and(|game| !state.ancestry_eligible(game));
+        if blocked {
+            self.clear_creation_guard_locked(guard, reason);
+        }
+    }
+
+    /// Arms the creation guard on `address` and adopts a copy there in the same state-lock
+    /// section, so [`ProposerState::refresh_adoptions`] never sees one without the other.
+    async fn arm_creation_guard(
+        &self,
+        sequence_number: u64,
+        parent_game_index: u32,
+        address: Address,
+        root_claim: B256,
+        extra_data: Vec<u8>,
+        adoption: Adoption,
+    ) {
+        // Serialize with ancestry updates through the state lock. If the receipt
+        // returns after its parent was invalidated or disallowed, re-arming this
+        // guard would suppress fallback creation indefinitely at a frozen horizon.
+        let mut state = self.state.write().await;
+        let parent_became_blocked = if parent_game_index == u32::MAX {
+            false
+        } else {
+            state
+                .games
+                .get(&U256::from(parent_game_index))
+                .is_none_or(|parent| !state.ancestry_eligible(parent))
+        };
+        if parent_became_blocked {
+            tracing::info!(
+                sequence_number,
+                parent_game_index,
+                game_address = ?address,
+                "Not arming creation guard: parent became blocked while receipt was pending"
+            );
+            return;
+        }
+
+        *self.creation_guard.lock().await =
+            Some(CreationGuard { address, sequence_number, root_claim, extra_data });
+        state.adopt(address, adoption);
+    }
+
+    async fn invalid_game_result(&self, index: U256, game_address: Address) -> GameFetchResult {
+        self.reset_creation_guard(
+            Some(game_address),
+            "tracked game became terminal during discovery",
+        )
+        .await;
+        GameFetchResult::InvalidGame { index }
+    }
+
+    /// Rejects a terminally invalid game. Games created by this proposer stay cached as
+    /// lifecycle-only records so they can still be resolved, closed, and claimed.
+    async fn terminal_invalid_game(&self, game: &Game) -> GameFetchResult {
+        if game.creator == self.proposer_address {
+            return self.retain_own_invalid_game(game, false).await;
+        }
+        self.invalid_game_result(game.index, game.address).await
+    }
+
+    /// Retains a proposer-created game awaiting validation when the registry already disallows
+    /// it: it can never become valid ancestry, so recover its bond instead of waiting.
+    async fn retain_disallowed_own_game(
+        &self,
+        game: &Game,
+        pinned_block: BlockId,
+    ) -> Result<Option<GameFetchResult>> {
+        if game.creator != self.proposer_address ||
+            !self
+                .l1_view
+                .game_standing(game.address, game.anchor_state_registry, pinned_block)
+                .await?
+                .disallowed()
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.retain_own_invalid_game(game, true).await))
+    }
+
+    async fn retain_own_invalid_game(&self, game: &Game, disallowed: bool) -> GameFetchResult {
+        let affected = {
+            let mut state = self.state.write().await;
+            state.games.insert(game.index, Game { disallowed, ..game.clone() });
+            state.invalidate_subtree(game.index)
+        };
+        self.reset_creation_guard_for_removed_games(
+            &affected,
+            "tracked game retained for lifecycle recovery",
+        )
+        .await;
+        for address in affected {
+            self.proof_engine.clear(address);
+        }
+        tracing::info!(
+            game_index = %game.index,
+            game_address = ?game.address,
+            disallowed,
+            "Retaining proposer-created invalid game for lifecycle recovery"
+        );
+        GameFetchResult::LifecycleOnly { game_address: game.address, deadline: game.deadline }
     }
 
     /// Rechecks prior pending games; games first seen this cycle wait until the next sync.
@@ -1202,27 +1985,34 @@ impl Proposer {
         &self,
         newly_pending: &[CompactGameSummary],
         discovered_anchor_deadline: Option<u64>,
+        anchor_address: Address,
         pinned_block: BlockId,
-    ) {
+    ) -> Result<()> {
         let previously_pending = {
-            let pending = self.pending_games.read().await;
-            pending
-                .keys()
-                .copied()
-                .filter(|index| !newly_pending.iter().any(|game| game.factory_index == *index))
-                .collect::<Vec<_>>()
+            let mut state = self.state.write().await;
+            let previously_pending = state
+                .pending_games
+                .values()
+                .filter(|pending_game| {
+                    !newly_pending
+                        .iter()
+                        .any(|game| game.factory_index == pending_game.factory_index)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            state
+                .pending_games
+                .extend(newly_pending.iter().cloned().map(|game| (game.factory_index, game)));
+            previously_pending
         };
-        self.pending_games
-            .write()
-            .await
-            .extend(newly_pending.iter().cloned().map(|game| (game.factory_index, game)));
         let anchor_deadline = match discovered_anchor_deadline {
             Some(deadline) => Some(deadline),
             None => self.state.read().await.anchor_game.as_ref().map(|game| game.deadline),
         };
 
-        for index in previously_pending {
-            match self.fetch_game(index, pinned_block).await {
+        for pending_game in previously_pending {
+            let index = pending_game.factory_index;
+            match self.fetch_game(index, anchor_address, pinned_block).await {
                 Ok(GameFetchResult::Pending {
                     index,
                     game_address,
@@ -1230,8 +2020,9 @@ impl Proposer {
                     sequence_number,
                     deadline,
                     prestate,
+                    creator,
                 }) => {
-                    self.pending_games.write().await.insert(
+                    self.state.write().await.pending_games.insert(
                         index,
                         CompactGameSummary {
                             factory_index: index,
@@ -1241,33 +2032,61 @@ impl Proposer {
                         },
                     );
                     let _ = self.prestates.ensure_loaded(prestate).await;
-                    let owned = self.prestates.known_prestates().await.contains(&prestate);
+                    let owned = self.owned_creators.contains(&creator) &&
+                        self.prestates.known_prestates().await.contains(&prestate);
                     if owned {
                         tracing::debug!(
                             game_index = %index,
                             "Keeping pending owned game re-checkable (eviction exempt)"
                         );
                     } else if let Some(anchor_deadline) = anchor_deadline &&
-                        pending_evictable(anchor_deadline, deadline)
+                        beyond_deadline_lag(
+                            anchor_deadline,
+                            deadline,
+                            self.config.max_game_deadline_lag,
+                        )
                     {
                         tracing::warn!(
                             game_index = %index,
                             game_deadline = deadline,
                             anchor_deadline,
-                            "Evicting pending game whose deadline fell behind the anchor beyond the lag cutoff"
+                            "Tombstoning pending game after its deadline fell behind the anchor beyond the lag cutoff"
                         );
-                        self.pending_games.write().await.remove(&index);
+                        let blocked_addresses = {
+                            let mut state = self.state.write().await;
+                            state.pending_games.remove(&index);
+                            let mut blocked_addresses = state.invalidate_subtree(index);
+                            // Include both addresses in case the factory entry changed while
+                            // pending.
+                            blocked_addresses.extend([pending_game.address, game_address]);
+                            blocked_addresses
+                        };
+                        self.reset_creation_guard_for_removed_games(
+                            &blocked_addresses,
+                            "pending tracked ancestry was tombstoned",
+                        )
+                        .await;
+                        for address in blocked_addresses {
+                            self.proof_engine.clear(address);
+                        }
                     }
                 }
                 Ok(GameFetchResult::InvalidGame { index }) => {
-                    self.pending_games.write().await.remove(&index);
-                    let removed_addresses = self.state.write().await.invalidate_subtree(index);
-                    for address in removed_addresses {
+                    let mut state = self.state.write().await;
+                    state.pending_games.remove(&index);
+                    let blocked_addresses = state.invalidate_subtree(index);
+                    self.reset_creation_guard_for_removed_games(
+                        &blocked_addresses,
+                        "tracked game was blocked after pending revalidation",
+                    )
+                    .await;
+                    drop(state);
+                    for address in blocked_addresses {
                         self.proof_engine.clear(address);
                     }
                 }
                 Ok(_) => {
-                    self.pending_games.write().await.remove(&index);
+                    self.state.write().await.pending_games.remove(&index);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -1276,9 +2095,13 @@ impl Proposer {
                         "Pending game re-validation failed; retrying next cycle"
                     );
                     ProposerGauge::GameSyncError.increment(1.0);
+                    if anchor_address != Address::ZERO && pending_game.address == anchor_address {
+                        return Err(error).context("registered anchor re-validation failed");
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     async fn game_sync_targets(&self) -> (Vec<GameSyncTarget>, HashSet<B256>) {
@@ -1293,6 +2116,8 @@ impl Proposer {
                     weth: game.weth,
                     anchor_state_registry: game.anchor_state_registry,
                     absolute_prestate: game.absolute_prestate,
+                    creator: game.creator,
+                    owned: state.is_owned(game, &self.owned_creators),
                 })
                 .collect::<Vec<_>>()
         };
@@ -1300,8 +2125,11 @@ impl Proposer {
             return (targets, HashSet::new());
         }
 
-        let mut prestates =
-            targets.iter().map(|target| target.absolute_prestate).collect::<Vec<_>>();
+        let mut prestates = targets
+            .iter()
+            .filter(|target| target.owned)
+            .map(|target| target.absolute_prestate)
+            .collect::<Vec<_>>();
         prestates.sort_unstable();
         prestates.dedup();
         for prestate in prestates {
@@ -1310,11 +2138,13 @@ impl Proposer {
         (targets, self.prestates.known_prestates().await)
     }
 
-    /// Reads only the status-specific facts needed to classify one game.
+    /// Reads only the status-specific facts needed to classify one game. A `lifecycle_only`
+    /// foreign record is never resolved by us, so its parent is not read.
     async fn observe_game_sync(
         &self,
         target: GameSyncTarget,
         known_prestates: &HashSet<B256>,
+        lifecycle_only: bool,
         pinned_block: BlockId,
     ) -> Result<GameSyncFacts> {
         let lifecycle = self
@@ -1323,47 +2153,89 @@ impl Proposer {
             .await?;
         match lifecycle.status {
             GameStatus::InProgress => {
-                let parent_resolved = if lifecycle.parent_index == u32::MAX {
-                    true
+                let owned_provable =
+                    target.owned && known_prestates.contains(&target.absolute_prestate);
+                let proposer_created = target.creator == self.proposer_address;
+                let parent_status = if lifecycle_only {
+                    GameStatus::InProgress
+                } else if lifecycle.parent_index == u32::MAX {
+                    GameStatus::DefenderWins
                 } else {
                     GameStatus::try_from(
                         self.l1_view
                             .parent_game_status(lifecycle.parent_index, pinned_block)
                             .await?,
                     )
-                    .context("invalid parent game status")? ==
-                        GameStatus::DefenderWins
+                    .context("invalid parent game status")?
                 };
                 Ok(GameSyncFacts::InProgress {
                     index: target.index,
                     lifecycle,
-                    parent_resolved,
-                    owned: known_prestates.contains(&target.absolute_prestate),
+                    parent_status,
+                    owned_provable,
+                    proposer_created,
                 })
             }
-            GameStatus::DefenderWins => {
+            GameStatus::DefenderWins | GameStatus::ChallengerWins => {
                 let bond = self
                     .l1_view
                     .bond_state(target.address, target.weth, self.proposer_address, pinned_block)
                     .await?;
                 let canonical_head_index = self.state.read().await.canonical_head_index;
-                Ok(GameSyncFacts::DefenderWins {
+                Ok(GameSyncFacts::Resolved {
                     index: target.index,
                     game_address: target.address,
                     lifecycle,
                     bond,
                     canonical_head_index,
+                    owned: target.owned,
                 })
             }
-            GameStatus::ChallengerWins => Ok(GameSyncFacts::ChallengerWins { index: target.index }),
         }
     }
 
     /// Applies the completed action batch under one state write lock.
-    async fn apply_game_sync_actions(&self, actions: Vec<GameSyncAction>) {
+    async fn apply_game_sync_actions(
+        &self,
+        standings: Vec<(U256, bool)>,
+        actions: Vec<GameSyncAction>,
+    ) {
         let mut state = self.state.write().await;
+        let pending_parent_indices = state
+            .pending_games
+            .values()
+            .filter(|game| game.parent_index != u32::MAX)
+            .map(|game| U256::from(game.parent_index))
+            .collect::<HashSet<_>>();
+        for (index, disallowed) in standings {
+            if let Some(game) = state.games.get_mut(&index) {
+                game.disallowed = disallowed;
+            }
+        }
+        {
+            let mut guard = self.creation_guard.lock().await;
+            self.clear_creation_guard_if_blocked(
+                &state,
+                &mut guard,
+                "tracked creation became ancestry-blocked",
+            );
+        }
         let mut progress_addresses_to_clear = Vec::new();
         for action in actions {
+            let (GameSyncAction::Update { index, lifecycle, .. } |
+            GameSyncAction::Remove { index, lifecycle, .. }) = action;
+            // A loss invalidates the cached subtree once; its records stay for lifecycle work.
+            if lifecycle.status == GameStatus::ChallengerWins &&
+                !state.invalid_games.contains(&index)
+            {
+                let blocked = state.invalidate_subtree(index);
+                self.reset_creation_guard_for_removed_games(
+                    &blocked,
+                    "tracked game was blocked by a ChallengerWins ancestor",
+                )
+                .await;
+                progress_addresses_to_clear.extend(blocked);
+            }
             match action {
                 GameSyncAction::Update {
                     index,
@@ -1394,43 +2266,51 @@ impl Proposer {
                         }
                     }
                 }
-                GameSyncAction::Remove(index) => {
-                    if let Some(game) = state.games.remove(&index) {
-                        progress_addresses_to_clear.push(game.address);
-                    }
-                    tracing::debug!(game_index = %index, "Removed game from cache");
-                }
-                GameSyncAction::RemoveSubtree(index) => {
-                    let subtree = state.descendants_of(index);
-                    let guarded_addr = *self.last_created_game_address.lock().await;
-                    if guarded_addr != Address::ZERO {
-                        let guard_in_subtree = subtree.iter().any(|idx| {
-                            state.games.get(idx).is_some_and(|game| game.address == guarded_addr)
-                        });
-                        if guard_in_subtree {
-                            self.last_created_game_l2_sequence_number.store(0, Ordering::Relaxed);
-                            *self.last_created_game_address.lock().await = Address::ZERO;
-                            tracing::info!(
-                                ?guarded_addr,
-                                root_index = %index,
-                                "Reset creation guard: tracked game removed by ChallengerWins"
-                            );
+                GameSyncAction::Remove { index, lifecycle, keep_ahead_of_anchor } => {
+                    // Preserve ancestry links while another game still references them; otherwise
+                    // a later standing change above an evicted intermediary becomes invisible.
+                    let retain = if keep_ahead_of_anchor {
+                        state.has_ancestry_dependent(index, &pending_parent_indices)
+                    } else {
+                        state.has_child(index, &pending_parent_indices)
+                    };
+                    if retain {
+                        if let Some(game) = state.games.get_mut(&index) {
+                            game.status = lifecycle.status;
+                            game.proposal_status = lifecycle.proposal_status;
+                            game.deadline = lifecycle.deadline;
+                            game.should_attempt_to_resolve = false;
+                            game.should_attempt_to_claim_bond = false;
+                            progress_addresses_to_clear.push(game.address);
                         }
+                        tracing::debug!(
+                            game_index = %index,
+                            "Retaining ancestry link for its dependents"
+                        );
+                    } else {
+                        if let Some(game) = state.games.remove(&index) {
+                            progress_addresses_to_clear.push(game.address);
+                        }
+                        tracing::debug!(game_index = %index, "Removed game from cache");
                     }
-                    progress_addresses_to_clear.extend(state.invalidate_subtree(index));
                 }
             }
         }
+        progress_addresses_to_clear.extend(
+            state
+                .games
+                .values()
+                .filter(|game| !state.ancestry_eligible(game))
+                .map(|game| game.address),
+        );
         drop(state);
         for address in progress_addresses_to_clear {
             self.proof_engine.clear(address);
         }
     }
 
-    /// Synchronizes the anchor game from the registry.
-    async fn sync_anchor_game(&self, pinned_block: BlockId) -> Result<()> {
-        let anchor_address = self.l1_view.registered_anchor_game(pinned_block).await?;
-
+    /// Aligns the cached anchor pointer with the address read from the registry.
+    async fn sync_anchor_game(&self, anchor_address: Address) {
         let mut state = self.state.write().await;
 
         if anchor_address == Address::ZERO {
@@ -1438,23 +2318,28 @@ impl Proposer {
         } else if let Some((_, anchor_game)) =
             state.games.iter().find(|(_, game)| game.address == anchor_address)
         {
-            state.anchor_game = Some(anchor_game.clone());
+            let anchor_game = anchor_game.clone();
+            if state.invalid_games.contains(&anchor_game.index) {
+                // Missing invalid roots disconnect independently blocked branches.
+                let trusted_subtree = state.descendants_of(anchor_game.index);
+                state.invalid_games.retain(|index| !trusted_subtree.contains(index));
+            }
+            state.anchor_game = Some(anchor_game);
             tracing::debug!(?anchor_address, "Anchor game updated in cache");
         } else {
-            // Anchor not in cache (pruned or not yet fetched); clear to prevent
-            // compute_canonical_head from following a stale subtree.
+            // Anchor not in cache (unsupported, pruned, or not yet fetched); clear to prevent
+            // compute_canonical_head from following a stale subtree. A pending anchor can
+            // still be installed by revalidation later in this sync cycle.
             state.anchor_game = None;
             tracing::debug!(?anchor_address, "Anchor game not in cache, clearing");
         }
-
-        Ok(())
     }
 
     /// Computes and stores the canonical head used to schedule new proposals, logging on change.
     async fn compute_canonical_head(&self) {
         let mut state = self.state.write().await;
 
-        let canonical_head = state.select_canonical_head();
+        let canonical_head = state.select_canonical_head(&self.owned_creators);
 
         let previous_canonical_index = state.canonical_head_index;
 
@@ -1482,21 +2367,26 @@ impl Proposer {
                 tracing::info!(
                     previous_canonical_index = ?previous_canonical_index,
                     total_games = state.games.len(),
-                    "Canonical head cleared: no valid games in cache"
+                    "Canonical head cleared: no owned head candidate and no anchor cached"
                 );
             }
         }
     }
 
-    /// Returns true if game creation may proceed for the currently registered
-    /// game implementation's prestate (see [`Self::prestate_usable_for_creation`]).
-    async fn registered_prestate_known(&self) -> Result<bool> {
+    /// Returns true if game creation may proceed for the currently registered game
+    /// implementation: its verifier must accept this SDK's proofs and its prestate must be
+    /// usable (see [`Self::prestate_usable_for_creation`]). Re-read every cycle, so a
+    /// registration rotated under a running proposer pauses creation until the SDK matches.
+    async fn registered_args_usable_for_creation(&self) -> Result<bool> {
         let args = self.l1_view.registered_game_args(BlockId::latest()).await?;
+        if !self.verifier_compatible(args.verifier).await? {
+            return Ok(false);
+        }
         Ok(self.prestate_usable_for_creation(args.absolute_prestate).await)
     }
 
     /// Returns whether game creation may proceed for `prestate`. Artifacts
-    /// must load, and network mode also requires key setup and vkey
+    /// must load, and an SP1 provider also requires key setup and vkey
     /// verification before a game is bonded on the prestate.
     ///
     /// Key setup takes tens of seconds per ELF, so this scheduler path starts
@@ -1506,7 +2396,7 @@ impl Proposer {
         if !self.prestates.ensure_loaded(prestate).await {
             return false;
         }
-        if self.config.proof_provider != ProofProviderKind::Network {
+        if !self.config.proof_provider.proves_with_sp1() {
             return true;
         }
         match self.prestates.key_verification_state(prestate).await {
@@ -1537,12 +2427,6 @@ impl Proposer {
         }
     }
 
-    /// Returns the loaded program ELFs for `prestate`, if present in the
-    /// cache. The defend path proves with these.
-    pub async fn prestate_programs(&self, prestate: B256) -> Option<Arc<PrestatePrograms>> {
-        self.prestates.programs(prestate).await
-    }
-
     /// Operator fee caps applied to every submitted transaction.
     const fn fee_caps_for(config: &ProposerConfig) -> FeeCaps {
         FeeCaps {
@@ -1571,15 +2455,13 @@ impl Proposer {
     }
 
     async fn resolve_games(&self) -> Result<()> {
-        // Ownership is prestate-based: the resolve set equals the
-        // willing-to-prove set.
-        let known_prestates = self.prestates.known_prestates().await;
+        // Classification only sets this flag for owned games with a known prestate and for
+        // signer-created games we may resolve to recover a bond.
         let candidates = {
             let state = self.state.read().await;
             state
                 .games
                 .values()
-                .filter(|game| game.is_owned(&known_prestates))
                 .filter(|game| game.should_attempt_to_resolve)
                 .cloned()
                 .collect::<Vec<_>>()
@@ -1590,7 +2472,7 @@ impl Proposer {
             // is derived from the pinned (lagged) snapshot, so a recently confirmed `resolve()` tx
             // may not yet be reflected. Querying at `latest` avoids re-submitting a resolution
             // that would only revert on chain.
-            match self.l1_view.game_status(game.address).await {
+            match self.l1_view.game_status(game.address, BlockId::latest()).await {
                 Ok(status) => match GameStatus::try_from(status) {
                     Ok(status) if status != GameStatus::InProgress => {
                         tracing::info!(
@@ -1649,16 +2531,13 @@ impl Proposer {
 
     /// Attempt to claim proposer bonds for any games flagged for claiming
     async fn claim_bonds(&self) -> Result<()> {
-        // Same ownership set as proving and resolution. Claims are
-        // credit-driven: iterating a foreign game where the proposer holds
-        // no credit is a no-op (the pre-flight reads classify it as done).
-        let known_prestates = self.prestates.known_prestates().await;
+        // Claims are credit-driven: the preflight is authoritative even if a
+        // prestate rotation means this proposer would no longer defend the game.
         let candidates = {
             let state = self.state.read().await;
             state
                 .games
                 .values()
-                .filter(|game| game.is_owned(&known_prestates))
                 .filter(|game| game.should_attempt_to_claim_bond)
                 .cloned()
                 .collect::<Vec<_>>()
@@ -1672,8 +2551,9 @@ impl Proposer {
             // submit a phase-2 payout before the WETH delay matures.
             let preflight =
                 self.l1_view.claim_preflight(game.address, game.weth, proposer_address).await;
-            let is_payout = match classify_claim_preflight(&preflight) {
-                ClaimPreflightDecision::Submit => false,
+            let decision = classify_claim_preflight(&preflight, game.disallowed);
+            let is_payout = match decision {
+                ClaimPreflightDecision::Submit | ClaimPreflightDecision::Close => false,
                 ClaimPreflightDecision::AlreadyClaimed => {
                     tracing::info!(
                         game_index = %game.index,
@@ -1745,13 +2625,22 @@ impl Proposer {
                 }
             };
 
-            tracing::info!(
-                game_index = %game.index,
-                game_address = ?game.address,
-                l2_sequence_end = %game.l2_sequence_number,
-                tx_hash = ?transaction_hash,
-                "Bond claimed successfully"
-            );
+            if decision == ClaimPreflightDecision::Close {
+                tracing::info!(
+                    game_index = %game.index,
+                    game_address = ?game.address,
+                    tx_hash = ?transaction_hash,
+                    "Closed game via claimCredit (no credit owed)"
+                );
+            } else {
+                tracing::info!(
+                    game_index = %game.index,
+                    game_address = ?game.address,
+                    l2_sequence_end = %game.l2_sequence_number,
+                    tx_hash = ?transaction_hash,
+                    "Bond claimed successfully"
+                );
+            }
 
             // If the pre-flight reads failed we cannot know the phase; skip
             // the count (under-count in a degraded state, never a double-count).
@@ -1780,15 +2669,24 @@ impl Proposer {
 
     /// Fetch game from the factory.
     ///
-    /// Terminal drops: unsupported game type, mismatched anchor state
-    /// registry, disrespected game type at creation, an `l2SequenceNumber`
-    /// exceeding `u64`, or another proposer's
-    /// claim contradicting the canonical super root (our OWN game's claim
-    /// mismatch is held pending instead of terminally dropped, since bad
-    /// supernode data is the likelier cause). A timestamp not yet safe from
-    /// this node's view yields `Pending` instead: excluded from the DAG but
-    /// re-validated on later syncs.
-    pub async fn fetch_game(&self, index: U256, pinned_block: BlockId) -> Result<GameFetchResult> {
+    /// The registered anchor is cached before any validation; the registry is its trust
+    /// source. A game from a creator this proposer does not own is cached as a trust-free
+    /// record after the identity and `u64` sequence checks: it is never validated against the
+    /// supernode, never pending, and never a head, parent, proof, or resolution target.
+    ///
+    /// For owned creators, terminal drops: unsupported game type, disrespected game type at
+    /// creation, an `l2SequenceNumber` exceeding `u64`, a non-refundable `ChallengerWins`
+    /// result, a claim contradicting a trusted canonical super root, or a canonical claim a
+    /// trusted response shows needs L1 data past the game's l1Head. A timestamp not yet safe
+    /// from this node's view, or a mismatch or past-l1Head requirement reported by an
+    /// untrusted response, yields `Pending` instead: excluded from the DAG but re-validated on
+    /// later syncs.
+    pub async fn fetch_game(
+        &self,
+        index: U256,
+        anchor_address: Address,
+        pinned_block: BlockId,
+    ) -> Result<GameFetchResult> {
         {
             let state = self.state.read().await;
 
@@ -1810,23 +2708,13 @@ impl Proposer {
                 expected_game_type = ZK_GAME_TYPE,
                 "Unsupported game type"
             );
+            self.reset_creation_guard(Some(game_address), "tracked game has unsupported game type")
+                .await;
             return Ok(GameFetchResult::UnsupportedType { game_address });
         }
 
         let claim_data = self.l1_view.game_claim(game_address, pinned_block).await?;
         let parent_index = claim_data.parent_index;
-
-        if parent_index != u32::MAX &&
-            self.state.read().await.invalid_games.contains(&U256::from(parent_index))
-        {
-            tracing::warn!(
-                game_index = %index,
-                ?game_address,
-                parent_index,
-                "Invalid game: parent belongs to a rejected game subtree"
-            );
-            return Ok(GameFetchResult::InvalidGame { index });
-        }
 
         // Capture the game's own immutable args: bond claims bind its WETH
         // and finality checks bind its registry, which can differ from the
@@ -1849,7 +2737,7 @@ impl Proposer {
                 ?game_address,
                 "Invalid game: l2SequenceNumber exceeds u64"
             );
-            return Ok(GameFetchResult::InvalidGame { index });
+            return Ok(self.invalid_game_result(index, game_address).await);
         };
         let validity = self.l1_view.game_validity(game_address, pinned_block).await?;
         let claim = validity.root_claim;
@@ -1860,18 +2748,52 @@ impl Proposer {
         // Enums are uint8 in the ABI; convert once at the read boundary.
         let (proposal_status, deadline) =
             (ProposalStatus::try_from(claim_data.status)?, claim_data.deadline);
+        let game = Game {
+            index,
+            address: game_address,
+            parent_index,
+            l2_sequence_number: sequence_number,
+            status,
+            proposal_status,
+            deadline,
+            should_attempt_to_resolve: false,
+            should_attempt_to_claim_bond: false,
+            absolute_prestate,
+            creator,
+            weth: game_weth,
+            anchor_state_registry: game_asr,
+            disallowed: false,
+        };
+        if game_address == anchor_address {
+            let mut state = self.state.write().await;
+            state.anchor_game = Some(game.clone());
+            state.games.insert(index, game);
+            tracing::info!(
+                game_index = %index,
+                ?game_address,
+                "Registered anchor game: adding trusted boundary to cache"
+            );
+            return Ok(GameFetchResult::ValidGame { game_address, deadline });
+        }
 
-        // A CHALLENGER_WINS game is terminal: children can never
-        // initialize on it (InvalidParentGame), it can never anchor, and
-        // the proposer holds no claimable credit in it. It never enters
-        // the DAG or the pending set.
+        if !self.owned_creators.contains(&creator) {
+            tracing::debug!(
+                game_index = %index,
+                ?game_address,
+                %creator,
+                "Caching game from a creator we do not own as a trust-free record"
+            );
+            self.state.write().await.games.insert(index, game);
+            return Ok(GameFetchResult::ValidGame { game_address, deadline });
+        }
+
         if status == GameStatus::ChallengerWins {
             tracing::info!(
                 game_index = %index,
                 ?game_address,
                 "Invalid game: resolved CHALLENGER_WINS (terminal)"
             );
-            return Ok(GameFetchResult::InvalidGame { index });
+            return Ok(self.terminal_invalid_game(&game).await);
         }
 
         // Drop games whose type does not respect the expected type.
@@ -1882,7 +2804,7 @@ impl Proposer {
                 expected_game_type = ZK_GAME_TYPE,
                 "Invalid game: game type was not respected when created"
             );
-            return Ok(GameFetchResult::InvalidGame { index });
+            return Ok(self.terminal_invalid_game(&game).await);
         }
 
         // Validate the claim against the canonical super root at the game's timestamp.
@@ -1891,7 +2813,7 @@ impl Proposer {
         // super-root query has a permanent failure class (the supernode maps
         // timestamps predating its recorded safe history to an error), so
         // propagating it would stall the cursor forever behind a single
-        // un-fetchable game - a state one bonded spam game at anchor+1 could
+        // un-fetchable game - a state one bonded game from an owned creator at anchor+1 could
         // force. Hold the game as pending instead: it stays outside the DAG
         // (never parent-eligible) and is re-checked each sync, bounded to one
         // query per cycle.
@@ -1899,6 +2821,11 @@ impl Proposer {
             match self.superroot_source.super_root_at_timestamp(sequence_number).await {
                 Ok(super_root_at) => super_root_at,
                 Err(e) => {
+                    if let Some(retained) =
+                        self.retain_disallowed_own_game(&game, pinned_block).await?
+                    {
+                        return Ok(retained);
+                    }
                     tracing::warn!(
                         game_index = %index,
                         ?game_address,
@@ -1914,6 +2841,7 @@ impl Proposer {
                         sequence_number,
                         deadline,
                         prestate: absolute_prestate,
+                        creator,
                     });
                 }
             };
@@ -1924,7 +2852,7 @@ impl Proposer {
                 // nearer is pending and re-validated next sync.
                 let local_safe = super_root_at.response.current_local_safe_timestamp;
                 if local_safe > 0 &&
-                    sequence_number > local_safe.saturating_add(MAX_GAME_DEADLINE_LAG)
+                    sequence_number > local_safe.saturating_add(MAX_FUTURE_GAME_TIMESTAMP_LAG)
                 {
                     tracing::warn!(
                         game_index = %index,
@@ -1933,7 +2861,11 @@ impl Proposer {
                         local_safe,
                         "Invalid game: timestamp beyond validation horizon"
                     );
-                    return Ok(GameFetchResult::InvalidGame { index });
+                    return Ok(self.terminal_invalid_game(&game).await);
+                }
+                if let Some(retained) = self.retain_disallowed_own_game(&game, pinned_block).await?
+                {
+                    return Ok(retained);
                 }
                 tracing::info!(
                     game_index = %index,
@@ -1948,10 +2880,16 @@ impl Proposer {
                     sequence_number,
                     deadline,
                     prestate: absolute_prestate,
+                    creator,
                 });
             }
             Some(super_root) if super_root.super_root != claim => {
                 if !response_trusted(&super_root_at.response) {
+                    if let Some(retained) =
+                        self.retain_disallowed_own_game(&game, pinned_block).await?
+                    {
+                        return Ok(retained);
+                    }
                     tracing::warn!(
                         game_index = %index,
                         ?game_address,
@@ -1966,6 +2904,7 @@ impl Proposer {
                         sequence_number,
                         deadline,
                         prestate: absolute_prestate,
+                        creator,
                     });
                 }
                 tracing::warn!(
@@ -1975,9 +2914,55 @@ impl Proposer {
                     canonical_super_root = ?super_root.super_root,
                     "Invalid game: root claim does not match canonical super root"
                 );
-                return Ok(GameFetchResult::InvalidGame { index });
+                return Ok(self.terminal_invalid_game(&game).await);
             }
-            Some(_) => {}
+            Some(_) => {
+                // The proof binds the game's l1Head, so a canonical root that needs L1 data past
+                // it can never be proven: the game loses if challenged (op-challenger's ZK actor
+                // challenges it) and must never become a parent.
+                let required_l1 = super_root_at
+                    .response
+                    .data
+                    .as_ref()
+                    .context("canonical super root response lost its data")?
+                    .verified_required_l1
+                    .number;
+                let l1_head_number =
+                    self.l1_view.game_l1_head_number(game_address, pinned_block).await?;
+                if required_l1 > l1_head_number {
+                    if !response_trusted(&super_root_at.response) {
+                        if let Some(retained) =
+                            self.retain_disallowed_own_game(&game, pinned_block).await?
+                        {
+                            return Ok(retained);
+                        }
+                        tracing::warn!(
+                            game_index = %index,
+                            ?game_address,
+                            required_l1,
+                            l1_head_number,
+                            "Game root needs L1 data past its L1 head per untrusted supernode response; deferring validation"
+                        );
+                        return Ok(GameFetchResult::Pending {
+                            index,
+                            game_address,
+                            parent_index,
+                            sequence_number,
+                            deadline,
+                            prestate: absolute_prestate,
+                            creator,
+                        });
+                    }
+                    tracing::warn!(
+                        game_index = %index,
+                        ?game_address,
+                        required_l1,
+                        l1_head_number,
+                        "Invalid game: canonical super root needs L1 data past the game's L1 head"
+                    );
+                    return Ok(self.terminal_invalid_game(&game).await);
+                }
+            }
         }
 
         tracing::info!(
@@ -1991,30 +2976,6 @@ impl Proposer {
             deadline = %deadline,
             "Valid game: adding to cache"
         );
-
-        let game = Game {
-            index,
-            address: game_address,
-            parent_index,
-            l2_sequence_number: sequence_number,
-            status,
-            proposal_status,
-            deadline,
-            should_attempt_to_resolve: false,
-            should_attempt_to_claim_bond: false,
-            absolute_prestate,
-            creator,
-            weth: game_weth,
-            anchor_state_registry: game_asr,
-        };
-
-        if game.creator != self.proposer_address {
-            tracing::info!(
-                game_index = %index,
-                creator = %game.creator,
-                "Discovered game created by another proposer; defense, resolution, and claims follow the prestate-based ownership set"
-            );
-        }
 
         let mut state = self.state.write().await;
         state.games.insert(index, game);
@@ -2039,6 +3000,10 @@ impl Proposer {
                 // node's view. Bail and retry on a later tick.
                 bail!("no canonical super root at timestamp {sequence_number} yet");
             };
+            // A root available at the selected safety horizon is sufficient for creation.
+            // `response_trusted` requires L1 to advance beyond the root's required block and is
+            // reserved for making contradictory existing claims terminal; applying it at the
+            // moving proposal horizon can prevent creation indefinitely.
             let extra_data = zk_extra_data(parent_game_index, &super_root.proof_bytes);
             let existing_game =
                 self.l1_view.game_by_uuid(super_root.super_root, extra_data.clone()).await?;
@@ -2050,6 +3015,74 @@ impl Proposer {
                     root_claim = %super_root.super_root,
                     "Creating game"
                 );
+                // Planning and execution are separate tasks. Recheck here, after all
+                // preparation and immediately before dispatch, so a newly disallowed
+                // ancestor cannot receive another bonded child.
+                if parent_game_index != u32::MAX &&
+                    self.admissible_parent_index(parent_game_index).await? !=
+                        Some(parent_game_index)
+                {
+                    tracing::info!(
+                        sequence_number,
+                        parent_game_index,
+                        "Skipping game creation: parent is no longer admissible"
+                    );
+                    return Ok(());
+                }
+                if parent_game_index == u32::MAX {
+                    let latest_head = self
+                        .l1_view
+                        .latest_head()
+                        .await?
+                        .context("failed to fetch latest L1 head before game creation")?;
+                    let latest_block = BlockId::hash(latest_head.hash);
+                    let latest_anchor = self.l1_view.registered_anchor_game(latest_block).await?;
+                    let cached_anchor = self
+                        .state
+                        .read()
+                        .await
+                        .anchor_game
+                        .as_ref()
+                        .map_or(Address::ZERO, |anchor| anchor.address);
+                    if latest_anchor != cached_anchor &&
+                        (latest_anchor == Address::ZERO ||
+                            self.l1_view.game_type(latest_anchor, latest_block).await? ==
+                                ZK_GAME_TYPE)
+                    {
+                        tracing::info!(
+                            sequence_number,
+                            ?latest_anchor,
+                            ?cached_anchor,
+                            "Skipping game creation: registered anchor is unavailable or changed"
+                        );
+                        return Ok(());
+                    }
+                    let args = self.l1_view.registered_game_args(latest_block).await?;
+                    let anchor =
+                        self.l1_view.anchor_root(args.anchor_state_registry, latest_block).await?;
+                    if anchor.root == B256::ZERO ||
+                        anchor.sequence_number >= U256::from(sequence_number)
+                    {
+                        tracing::info!(
+                            sequence_number,
+                            anchor_sequence_number = %anchor.sequence_number,
+                            "Skipping game creation: root does not advance the registered anchor"
+                        );
+                        return Ok(());
+                    }
+                }
+                // Same reason for the registration: the factory creates the game with
+                // whatever verifier and prestate are registered when the transaction lands,
+                // and a registration rotated since planning could bond a game this SDK
+                // cannot defend.
+                if !self.registered_args_usable_for_creation().await? {
+                    tracing::info!(
+                        sequence_number,
+                        parent_game_index,
+                        "Skipping game creation: registered game args are no longer usable"
+                    );
+                    return Ok(());
+                }
                 // Record the exact bytes before sending: if confirmation
                 // times out the tx may still land, and the record holds
                 // proposals until it is adopted or provably dead instead
@@ -2060,15 +3093,21 @@ impl Proposer {
                     sequence_number,
                     parent_game_index,
                 });
-                match self.create_game(super_root.super_root, extra_data).await {
+                match self.create_game(super_root.super_root, extra_data.clone()).await {
                     Ok(game_address) => {
                         *self.in_flight_creation.lock().await = None;
 
                         // Record the sequence number and address so creation planning skips a
                         // duplicate while the pinned cache has not caught up to this game.
-                        self.last_created_game_l2_sequence_number
-                            .store(sequence_number, Ordering::Relaxed);
-                        *self.last_created_game_address.lock().await = game_address;
+                        self.arm_creation_guard(
+                            sequence_number,
+                            parent_game_index,
+                            game_address,
+                            super_root.super_root,
+                            extra_data,
+                            Adoption::Owned,
+                        )
+                        .await;
                         ProposerGauge::GamesCreated.increment(1.0);
                         return Ok(());
                     }
@@ -2083,28 +3122,30 @@ impl Proposer {
                 }
             }
 
-            // A game with identical parameters already exists (UUID
-            // collision). If WE created it - a previous create tx landed
-            // after its confirmation timed out, leaving the guard unarmed -
-            // adopt it instead of advancing the timestamp, which would bond
-            // a second game on the same parent. Only a third-party
-            // collision advances.
-            let existing_creator = self.l1_view.game_creator(existing_game).await?;
-            if existing_creator == self.proposer_address {
+            // UUID collision: adopt the game there unless it is unusable
+            // ([`Self::uuid_occupant`]).
+            if let Some(adoption) = self.uuid_occupant(existing_game, sequence_number).await? {
                 tracing::info!(
                     sequence_number,
                     parent_game_index,
                     game_address = ?existing_game,
-                    "Adopting own existing game after create-tx uncertainty"
+                    ?adoption,
+                    "Adopting the existing game at our create's uuid"
                 );
-                self.last_created_game_l2_sequence_number.store(sequence_number, Ordering::Relaxed);
-                *self.last_created_game_address.lock().await = existing_game;
+                self.arm_creation_guard(
+                    sequence_number,
+                    parent_game_index,
+                    existing_game,
+                    super_root.super_root,
+                    extra_data,
+                    adoption,
+                )
+                .await;
                 return Ok(());
             }
-            // Third-party collision: advance the timestamp - bounded by the
-            // safety limit - and refetch a fresh super root (the proof
-            // embeds the timestamp). On reaching the bound, defer: the next
-            // sync adopts the existing game as canonical head.
+            // A game we cannot build on: advance the timestamp - bounded by the safety limit -
+            // and refetch a fresh super root (the proof embeds the timestamp). On reaching the
+            // bound, defer to the next sync.
             match advance_collision_timestamp(sequence_number, max_proposable) {
                 Some(next) => {
                     tracing::debug!(
@@ -2128,15 +3169,13 @@ impl Proposer {
 
     /// Resolves an in-flight creation left by a confirmation timeout.
     ///
-    /// Looks the recorded uuid up on the factory first: if the game exists
-    /// and is ours, adopt it (arm the duplicate-creation guard); if it is
-    /// another proposer's, the uuid is spent and no duplicate is possible.
-    /// Otherwise consult the signer's pool: while the pending transaction
-    /// count exceeds the latest, something of ours is still floating and
-    /// may land, so the record is kept and proposals stay held. Once the
-    /// pool drains, nothing of ours can land anymore - the original was
-    /// mined (the lookup above adopts it) or dropped - so the record
-    /// clears and normal proposals resume on the next tick.
+    /// Reads the signer's pool, then looks the recorded uuid up on the factory
+    /// ([`Self::try_adopt_recorded_uuid`]); in that order, a create mined between the two
+    /// reads shows in the lookup. With the uuid free, the pool read decides: while the
+    /// pending transaction count exceeds the latest, something of ours is still floating and
+    /// may land, so the record is kept and proposals stay held. Once the pool has drained,
+    /// nothing of ours can land anymore - the original was mined (the lookup adopts it) or
+    /// dropped - so the record clears and normal proposals resume on the next tick.
     ///
     /// The pool view is this node's: a transaction evicted here but alive
     /// in another pool can land after the clear. That residual re-creates
@@ -2148,11 +3187,11 @@ impl Proposer {
             return Ok(());
         };
 
+        let nonces = self.l1_view.nonce_state(self.proposer_address).await?;
         if self.try_adopt_recorded_uuid(&record).await? {
             return Ok(());
         }
 
-        let nonces = self.l1_view.nonce_state(self.proposer_address).await?;
         if nonces.pending > nonces.latest {
             tracing::info!(
                 sequence_number = record.sequence_number,
@@ -2173,11 +3212,10 @@ impl Proposer {
         Ok(())
     }
 
-    /// Resolves the record when its uuid already exists on the factory:
-    /// our own game is adopted (duplicate-creation guard armed), a foreign
-    /// copy spends the uuid either way. Returns whether the record was
-    /// resolved. Read errors keep the record and bubble (retried next
-    /// tick).
+    /// Resolves the record when its uuid already exists on the factory: a usable game there, ours
+    /// or a copy from another creator, is adopted (duplicate-creation guard armed); an unusable
+    /// one only clears the record, and the collision walk then steps past it. Returns whether the
+    /// record was resolved. Read errors keep the record and bubble (retried next tick).
     async fn try_adopt_recorded_uuid(&self, record: &InFlightCreation) -> Result<bool> {
         let existing_game =
             self.l1_view.game_by_uuid(record.root_claim, record.extra_data.clone()).await?;
@@ -2185,33 +3223,101 @@ impl Proposer {
             return Ok(false);
         }
 
-        let existing_creator = self.l1_view.game_creator(existing_game).await?;
-        if existing_creator == self.proposer_address {
-            // Our stuck create landed after all: adopt it. Not counted
-            // in GamesCreated, consistent with the collision-adoption
-            // path (accepted under-count).
-            tracing::info!(
-                sequence_number = record.sequence_number,
-                parent_game_index = record.parent_game_index,
-                game_address = ?existing_game,
-                "Adopting in-flight game that landed after its confirmation timeout"
-            );
-            self.last_created_game_l2_sequence_number
-                .store(record.sequence_number, Ordering::Relaxed);
-            *self.last_created_game_address.lock().await = existing_game;
-        } else {
+        let Some(adoption) = self.uuid_occupant(existing_game, record.sequence_number).await?
+        else {
             tracing::info!(
                 sequence_number = record.sequence_number,
                 game_address = ?existing_game,
-                "In-flight uuid was created by another proposer; no duplicate possible"
+                "In-flight uuid holds a game that cannot carry our chain; clearing the record"
             );
-        }
+            *self.in_flight_creation.lock().await = None;
+            return Ok(true);
+        };
+        // Not counted in GamesCreated, consistent with the collision-adoption path
+        // (accepted under-count).
+        tracing::info!(
+            sequence_number = record.sequence_number,
+            parent_game_index = record.parent_game_index,
+            game_address = ?existing_game,
+            ?adoption,
+            "Adopting the game at the in-flight uuid after its confirmation timeout"
+        );
+        self.arm_creation_guard(
+            record.sequence_number,
+            record.parent_game_index,
+            existing_game,
+            record.root_claim,
+            record.extra_data.clone(),
+            adoption,
+        )
+        .await;
         *self.in_flight_creation.lock().await = None;
         Ok(true)
     }
 
-    /// Fetch the proposer metrics.
-    async fn fetch_proposer_metrics(&self) -> Result<()> {
+    /// Classifies the game at the uuid of our create at `sequence_number`; `None` when it cannot
+    /// carry our chain. The uuid fixes its parent, timestamp, and claim
+    /// ([`ProposerState::adopted`]), but no game can carry our chain when the cache holds it as
+    /// lost or disallowed, it lost (a lost foreign record leaves the cache), it was created while
+    /// ZK games were not respected (no child can be created on it), or it is challenged with less
+    /// than half its prove window left (a defense may not land in time, and our children would
+    /// lose with it). A copy also cannot when:
+    /// - its l1Head predates the L1 data its root needs: made from unsafe L2 data, its proof can
+    ///   never bind that l1Head;
+    /// - it starts below the registered anchor: a root copy made before the anchor moved spans more
+    ///   than our root would;
+    /// - this proposer cannot prove its prestate, or its verifier rejects the linked sp1-sdk's
+    ///   proofs.
+    async fn uuid_occupant(&self, game: Address, sequence_number: u64) -> Result<Option<Adoption>> {
+        let cached_eligible = {
+            let state = self.state.read().await;
+            state
+                .games
+                .values()
+                .find(|cached| cached.address == game)
+                .is_none_or(|cached| state.ancestry_eligible(cached))
+        };
+        let validity = self.l1_view.game_validity(game, BlockId::latest()).await?;
+        let claim = self.l1_view.game_claim(game, BlockId::latest()).await?;
+        let prove_window_short =
+            ProposalStatus::try_from(claim.status)? == ProposalStatus::Challenged && {
+                let max_prove_duration = *self
+                    .max_prove_duration
+                    .get()
+                    .context("max_prove_duration must be set via try_init")?;
+                let now = self.l1_view.latest_l1_timestamp().await?;
+                check_deadline_status(now, claim.deadline, max_prove_duration) != DeadlineStatus::Ok
+            };
+        if !cached_eligible ||
+            validity.status == GameStatus::ChallengerWins ||
+            !validity.was_respected ||
+            prove_window_short
+        {
+            return Ok(None);
+        }
+        let creator = self.l1_view.game_creator(game).await?;
+        if self.owned_creators.contains(&creator) {
+            return Ok(Some(Adoption::Owned));
+        }
+        let inputs = self.l1_view.proof_inputs(game).await?;
+        let required_l1 = self
+            .superroot_source
+            .super_root_at_timestamp(sequence_number)
+            .await?
+            .response
+            .data
+            .map(|data| data.verified_required_l1.number);
+        let args = self.l1_view.registered_game_args(BlockId::latest()).await?;
+        let anchor =
+            self.l1_view.anchor_root(args.anchor_state_registry, BlockId::latest()).await?;
+        let usable = required_l1.is_some_and(|required| required <= inputs.l1_head_number) &&
+            U256::from(inputs.starting_sequence_number) >= anchor.sequence_number &&
+            self.prestate_usable_for_creation(validity.absolute_prestate).await &&
+            self.verifier_compatible(inputs.verifier).await?;
+        Ok(usable.then_some(Adoption::Copy))
+    }
+
+    async fn fetch_proposer_metrics(&self) {
         let (canonical_head_sequence_number, canonical_head_index, anchor_game) = {
             let state = self.state.read().await;
             (
@@ -2233,12 +3339,142 @@ impl Proposer {
         if let Some(anchor_game) = anchor_game {
             ProposerGauge::AnchorGameL2SequenceNumber.set(anchor_game.l2_sequence_number as f64);
         }
+        record_proof_requests(&self.proof_engine.request_counts());
 
-        // Highest proposable super-root timestamp under the configured safety level.
-        let max_proposable = self.max_proposable_timestamp().await?;
-        ProposerGauge::MaxProposableSequenceNumber.set(max_proposable as f64);
+        tokio::join!(
+            self.collect_gauge(ProposerGauge::MaxProposableSequenceNumber, async {
+                self.max_proposable_timestamp().await.map(|value| Some(value as f64))
+            }),
+            self.collect_gauge(ProposerGauge::SignerBalanceEth, async {
+                let balance = self.l1_view.signer_balance(self.proposer_address).await?;
+                Ok(Some(token_balance(balance)))
+            }),
+            self.collect_gauges(
+                [ProposerGauge::SignerNonce, ProposerGauge::SignerPendingNonce],
+                async {
+                    let nonces = self.l1_view.nonce_state(self.proposer_address).await?;
+                    Ok(Some([nonces.latest as f64, nonces.pending as f64]))
+                }
+            ),
+            async {
+                if self.config.proof_provider.has_prove_balance() {
+                    self.collect_gauge(
+                        ProposerGauge::ProveBalance,
+                        self.proof_engine.prove_balance(),
+                    )
+                    .await;
+                }
+            },
+        );
+    }
 
-        Ok(())
+    async fn collect_gauge(
+        &self,
+        gauge: ProposerGauge,
+        sample: impl Future<Output = Result<Option<f64>>>,
+    ) {
+        self.collect_gauges([gauge], async { Ok(sample.await?.map(|value| [value])) }).await;
+    }
+
+    /// Sets gauges read together from one observation; a failed observation marks all of them
+    /// `NaN`.
+    async fn collect_gauges<const N: usize>(
+        &self,
+        gauges: [ProposerGauge; N],
+        sample: impl Future<Output = Result<Option<[f64; N]>>>,
+    ) {
+        let timeout = Duration::from_secs(self.config.proof_provider_config.network_calls_timeout);
+        match time::timeout(timeout, sample)
+            .await
+            .context("metric observation timed out")
+            .and_then(|result| result)
+        {
+            Ok(Some(values)) => {
+                for (gauge, value) in gauges.into_iter().zip(values) {
+                    gauge.set(value);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                for gauge in gauges {
+                    gauge.set(f64::NAN);
+                }
+                tracing::warn!(?gauges, %error, "Failed to fetch metric");
+                ProposerGauge::MetricsError.increment(1.0);
+            }
+        }
+    }
+
+    /// Counts fresh observations even when the full snapshot is incomplete.
+    async fn record_deadline_metrics(&self, now: u64, observed_indices: &[U256], complete: bool) {
+        let state = self.state.read().await;
+        let addresses = state.games.values().map(|game| game.address).collect::<HashSet<_>>();
+        self.missed_deadlines
+            .lock()
+            .await
+            .retain(|missed| addresses.contains(&missed.game_address));
+        let mut remaining = f64::INFINITY;
+        for game in
+            observed_indices.iter().filter_map(|index| state.games.get(index)).filter(|game| {
+                state.is_owned(game, &self.owned_creators) &&
+                    state.ancestry_eligible(game) &&
+                    game.status == GameStatus::InProgress
+            })
+        {
+            let signer_chain = state.signer_chain(game, self.proposer_address);
+            self.record_game_deadline(game, signer_chain, game.proposal_status, game.deadline, now)
+                .await;
+            if game.proposal_status == ProposalStatus::Challenged {
+                let seconds = i128::from(game.deadline) - i128::from(now);
+                remaining = remaining.min(seconds as f64);
+            }
+        }
+        if !complete || !state.pending_games.is_empty() {
+            remaining = f64::NAN;
+        }
+        ProposerGauge::DefenseDeadlineRemainingSeconds.set(remaining);
+    }
+
+    async fn record_deadline_for_address(
+        &self,
+        game_address: Address,
+        status: ProposalStatus,
+        deadline: u64,
+        now: u64,
+    ) {
+        let state = self.state.read().await;
+        if let Some(game) = state.games.values().find(|game| game.address == game_address) {
+            let signer_chain = state.signer_chain(game, self.proposer_address);
+            self.record_game_deadline(game, signer_chain, status, deadline, now).await;
+        }
+    }
+
+    /// Records a missed defense deadline, or a missed fast-finality deadline on a
+    /// [`signer_chain`](ProposerState::signer_chain) game; returns whether it was new.
+    async fn record_game_deadline(
+        &self,
+        game: &Game,
+        signer_chain: bool,
+        status: ProposalStatus,
+        deadline: u64,
+        now: u64,
+    ) -> bool {
+        let is_defense = match status {
+            ProposalStatus::Challenged => true,
+            ProposalStatus::Unchallenged if self.config.fast_finality_mode && signer_chain => false,
+            _ => return false,
+        };
+        if now > deadline &&
+            self.missed_deadlines.lock().await.insert(MissedDeadline {
+                game_address: game.address,
+                is_defense,
+                deadline,
+            })
+        {
+            record_deadline_passed(is_defense);
+            return true;
+        }
+        false
     }
 
     /// Spawn a dedicated metrics collection task
@@ -2248,10 +3484,7 @@ impl Proposer {
             let mut metrics_timer = time::interval(Duration::from_secs(15));
             loop {
                 metrics_timer.tick().await;
-                if let Err(e) = proposer_metrics.fetch_proposer_metrics().await {
-                    tracing::warn!("Failed to fetch metrics: {:?}", e);
-                    ProposerGauge::MetricsError.increment(1.0);
-                }
+                proposer_metrics.fetch_proposer_metrics().await;
             }
         });
     }
@@ -2350,7 +3583,10 @@ impl Proposer {
         }
     }
 
-    async fn determine_pending_operations(&self) -> Vec<OperationSummary> {
+    async fn determine_pending_operations(
+        &self,
+        ancestry_decision: AncestryDecision,
+    ) -> Vec<OperationSummary> {
         let mut deduplicated = {
             let tasks = self.tasks.lock().await;
             tasks
@@ -2360,10 +3596,24 @@ impl Proposer {
         };
         let mut planned = Vec::new();
 
+        // Reconcile an unresolved create even when new ancestry work is blocked, so a late
+        // inclusion is adopted before any future proposal can be planned.
         if deduplicated.contains(&TaskDeduplicationKey::Creation) {
             tracing::info!("Game creation task already active");
-        } else {
-            match self.plan_game_creation(&mut planned, &mut deduplicated).await {
+        } else if let Some((sequence_number, parent_game_index)) = self
+            .in_flight_creation
+            .lock()
+            .await
+            .as_ref()
+            .map(|record| (record.sequence_number, record.parent_game_index))
+        {
+            planned
+                .push(OperationSummary::ReconcileCreation { sequence_number, parent_game_index });
+            deduplicated.insert(TaskDeduplicationKey::Creation);
+            tracing::info!("Successfully planned game creation reconciliation task");
+        } else if ancestry_decision != AncestryDecision::Blocked {
+            match self.plan_game_creation(&mut planned, &mut deduplicated, ancestry_decision).await
+            {
                 Ok(true) => tracing::info!("Successfully planned game creation task"),
                 Ok(false) => {
                     tracing::debug!("No game creation needed - proposal interval not elapsed")
@@ -2372,10 +3622,14 @@ impl Proposer {
             }
         }
 
-        match self.plan_game_defense_tasks(&mut planned, &mut deduplicated).await {
-            Ok(true) => tracing::info!("Successfully planned game defense tasks"),
-            Ok(false) => tracing::debug!("No games need defense or defense is at capacity"),
-            Err(e) => tracing::warn!("Failed to plan game defense tasks: {:?}", e),
+        if ancestry_decision == AncestryDecision::Blocked {
+            tracing::warn!("Skipping game creation and proving without a trustworthy L1 view");
+        } else {
+            match self.plan_game_defense_tasks(&mut planned, &mut deduplicated).await {
+                Ok(true) => tracing::info!("Successfully planned game defense tasks"),
+                Ok(false) => tracing::debug!("No games need defense or defense is at capacity"),
+                Err(e) => tracing::warn!("Failed to plan game defense tasks: {:?}", e),
+            }
         }
 
         if deduplicated.insert(TaskDeduplicationKey::Resolution) {
@@ -2394,16 +3648,15 @@ impl Proposer {
     }
 
     async fn cycle_snapshot(&self, sync_disposition: SyncDisposition) -> CycleSnapshot {
-        let (anchor, canonical_head_index, canonical_head_sequence_number) = {
+        let (anchor, canonical_head_index, canonical_head_sequence_number, mut pending_games) = {
             let state = self.state.read().await;
             (
                 state.anchor_game.as_ref().map(CompactGameSummary::from),
                 state.canonical_head_index,
                 state.canonical_head_sequence_number,
+                state.pending_games.values().cloned().collect::<Vec<_>>(),
             )
         };
-        let mut pending_games =
-            self.pending_games.read().await.values().cloned().collect::<Vec<_>>();
         pending_games.sort_unstable();
         let in_flight_creation =
             self.in_flight_creation.lock().await.as_ref().map(|creation| InFlightCreationSummary {
@@ -2431,7 +3684,11 @@ impl Proposer {
         });
 
         CycleSnapshot {
-            last_successful_pinned_l1: *self.last_successful_pinned_l1.read().await,
+            last_successful_pinned_l1: self
+                .last_successful_sync
+                .read()
+                .await
+                .map(|sync| sync.pinned_l1),
             sync_disposition,
             anchor,
             canonical_head_index,
@@ -2468,103 +3725,155 @@ impl Proposer {
         }
     }
 
+    /// Rechecks a game's cached ancestry against one latest L1 block.
+    /// Defers on an anchor change or a `ChallengerWins` link; a disallowed link is ineligible.
+    /// Proofs may cross a non-ZK anchor only after sync clears the old cached anchor.
+    async fn latest_ancestry_eligibility(
+        &self,
+        index: U256,
+        address: Address,
+        allow_unsupported_anchor: bool,
+    ) -> Result<ActionEligibility> {
+        let (anchor_index, cached_anchor_address, chain) = {
+            let state = self.state.read().await;
+            if !state
+                .games
+                .get(&index)
+                .is_some_and(|game| game.address == address && state.ancestry_eligible(game))
+            {
+                return Ok(ActionEligibility::Ineligible);
+            }
+            let Some(chain) = state.eligibility_chain(index) else {
+                return Ok(ActionEligibility::Ineligible);
+            };
+            (
+                state.anchor_game.as_ref().map(|anchor| anchor.index),
+                state.anchor_game.as_ref().map_or(Address::ZERO, |anchor| anchor.address),
+                chain,
+            )
+        };
+
+        let head =
+            self.l1_view.latest_head().await?.context("failed to fetch latest L1 ancestry head")?;
+        let latest_block = BlockId::hash(head.hash);
+        let latest_anchor_address = self.l1_view.registered_anchor_game(latest_block).await?;
+        if latest_anchor_address != cached_anchor_address &&
+            !(allow_unsupported_anchor &&
+                cached_anchor_address == Address::ZERO &&
+                latest_anchor_address != Address::ZERO &&
+                self.l1_view.game_type(latest_anchor_address, latest_block).await? !=
+                    ZK_GAME_TYPE)
+        {
+            tracing::info!(
+                ?cached_anchor_address,
+                ?latest_anchor_address,
+                "Registered anchor changed at latest; deferring ancestry-gated action"
+            );
+            return Ok(ActionEligibility::Deferred);
+        }
+
+        for (game_index, game_address, registry) in chain {
+            let (standing, status) = tokio::join!(
+                self.l1_view.game_standing(game_address, registry, latest_block),
+                self.l1_view.game_status(game_address, latest_block),
+            );
+            if standing?.disallowed() {
+                let mut state = self.state.write().await;
+                if let Some(game) = state.games.get_mut(&game_index) {
+                    game.disallowed = true;
+                }
+                let mut guard = self.creation_guard.lock().await;
+                self.clear_creation_guard_if_blocked(
+                    &state,
+                    &mut guard,
+                    "tracked creation became ancestry-blocked at latest",
+                );
+                drop(guard);
+                drop(state);
+                self.compute_canonical_head().await;
+                return Ok(ActionEligibility::Ineligible);
+            }
+            if GameStatus::try_from(status?).context("invalid ancestry game status")? ==
+                GameStatus::ChallengerWins
+            {
+                tracing::info!(
+                    game_index = %game_index,
+                    ?game_address,
+                    "Ancestry game is ChallengerWins at latest; waiting for confirmed sync"
+                );
+                return Ok(ActionEligibility::Deferred);
+            }
+        }
+
+        let state = self.state.read().await;
+        if !state
+            .games
+            .get(&index)
+            .is_some_and(|game| game.address == address && state.ancestry_eligible(game))
+        {
+            return Ok(ActionEligibility::Ineligible);
+        }
+        if state.anchor_game.as_ref().map(|anchor| anchor.index) != anchor_index {
+            return Ok(ActionEligibility::Deferred);
+        }
+        Ok(ActionEligibility::Eligible)
+    }
+
+    /// Resolves a chosen parent to the index creation should use. A current-registry
+    /// rejection falls back to the anchor root without changing the game's own-registry
+    /// standing; a missing or ancestry-blocked parent defers creation.
+    async fn admissible_parent_index(&self, parent_game_index: u32) -> Result<Option<u32>> {
+        let index = U256::from(parent_game_index);
+        let Some(parent_address) =
+            self.state.read().await.games.get(&index).map(|game| game.address)
+        else {
+            tracing::debug!(
+                parent_game_index,
+                "Chosen parent not in cache; deferring creation until the next sync"
+            );
+            return Ok(None);
+        };
+        match self.latest_ancestry_eligibility(index, parent_address, false).await? {
+            ActionEligibility::Eligible => {}
+            ActionEligibility::Deferred | ActionEligibility::Ineligible => return Ok(None),
+        }
+
+        let registry =
+            self.l1_view.registered_game_args(BlockId::latest()).await?.anchor_state_registry;
+        if self.l1_view.parent_standing(parent_address, registry).await?.disallowed() {
+            tracing::info!(
+                parent_game_index,
+                ?parent_address,
+                ?registry,
+                "Chosen parent is disallowed by the registered registry; using the anchor root"
+            );
+            return Ok(Some(u32::MAX));
+        }
+
+        Ok(Some(parent_game_index))
+    }
+
     async fn plan_game_creation(
         &self,
         planned: &mut Vec<OperationSummary>,
         deduplicated: &mut HashSet<TaskDeduplicationKey>,
+        ancestry_decision: AncestryDecision,
     ) -> Result<bool> {
-        // An unresolved create takes precedence over new proposals: hold
-        // them until its uuid is adopted or provably dead, so a
-        // stuck-then-included original can never be joined by a sibling at
-        // a fresh timestamp.
-        let in_flight_sequence_number = self
-            .in_flight_creation
-            .lock()
-            .await
-            .as_ref()
-            .map(|record| (record.sequence_number, record.parent_game_index));
-        if let Some((sequence_number, parent_game_index)) = in_flight_sequence_number {
-            planned
-                .push(OperationSummary::ReconcileCreation { sequence_number, parent_game_index });
-            deduplicated.insert(TaskDeduplicationKey::Creation);
-            return Ok(true);
-        }
-
         let (should_create, next_sequence_number, parent_game_index) =
-            self.plan_game_creation_decision(planned, deduplicated).await?;
+            self.plan_game_creation_decision(planned, deduplicated, ancestry_decision).await?;
         if !should_create {
             return Ok(false);
         }
 
-        // A retired or blacklisted parent reverts child creation forever
-        // (ZKDisputeGame.initialize consults the registered registry's
-        // isGameBlacklisted/isGameRetired at create time; nothing at resolve
-        // time ever prunes such a parent). Check the chosen parent against
-        // the registry a new child would bind - the currently registered
-        // one, not the parent's own (they differ across ASR swaps) - and
-        // drop its subtree so head selection falls back next sync. Bare
-        // isGameProper would be wrong here: its paused() clause is true for
-        // every game during a superchain pause and would mass-evict the
-        // cache.
-        if parent_game_index != u32::MAX {
-            let parent_address = {
-                let state = self.state.read().await;
-                state.games.get(&U256::from(parent_game_index)).map(|game| game.address)
-            };
-            let Some(parent_address) = parent_address else {
-                // A non-MAX parent index that is absent from the cache is a
-                // dangling head reference (e.g. right after this block removed
-                // its subtree, before the next full sync re-picks the head).
-                // Creating against it would be exactly the doomed creation
-                // this check exists to prevent, so defer instead.
-                tracing::debug!(
-                    parent_index = parent_game_index,
-                    "Chosen parent not in cache (dangling head after subtree removal); deferring creation until the next sync"
-                );
+        let parent_game_index = if parent_game_index == u32::MAX {
+            parent_game_index
+        } else {
+            let Some(parent_game_index) = self.admissible_parent_index(parent_game_index).await?
+            else {
                 return Ok(false);
             };
-            // Standing must be current, not pinned: retirement/blacklisting
-            // is retroactive and the child binds the registry at create time.
-            let registry =
-                self.l1_view.registered_game_args(BlockId::latest()).await?.anchor_state_registry;
-            let standing = self.l1_view.parent_standing(parent_address, registry).await?;
-            if standing.disallowed() {
-                tracing::warn!(
-                    parent_index = parent_game_index,
-                    ?parent_address,
-                    blacklisted = standing.blacklisted,
-                    retired = standing.retired,
-                    "Chosen parent can no longer be built on; dropping its subtree"
-                );
-                let root_index = U256::from(parent_game_index);
-                let mut state = self.state.write().await;
-                // Mirror sync_games' RemoveSubtree handling: reset the
-                // duplicate-creation guard if the removed subtree contains
-                // the game it tracks (descendants_of includes the root).
-                let guarded_addr = *self.last_created_game_address.lock().await;
-                if guarded_addr != Address::ZERO {
-                    let guard_in_subtree = state
-                        .descendants_of(root_index)
-                        .iter()
-                        .any(|idx| state.games.get(idx).is_some_and(|g| g.address == guarded_addr));
-                    if guard_in_subtree {
-                        self.last_created_game_l2_sequence_number.store(0, Ordering::Relaxed);
-                        *self.last_created_game_address.lock().await = Address::ZERO;
-                        tracing::info!(
-                            ?guarded_addr,
-                            root_index = parent_game_index,
-                            "Reset creation guard: tracked game removed with a retired/blacklisted ancestor"
-                        );
-                    }
-                }
-                let removed_addresses = state.invalidate_subtree(root_index);
-                drop(state);
-                for address in removed_addresses {
-                    self.proof_engine.clear(address);
-                }
-                return Ok(false);
-            }
-        }
+            parent_game_index
+        };
 
         planned.push(OperationSummary::ProposeGame {
             sequence_number: next_sequence_number,
@@ -2577,7 +3886,7 @@ impl Proposer {
     /// Check if we should create a game.
     ///
     /// In fast finality mode this first selects proving for owned
-    /// unchallenged games without one (up to `KONA_SP1_PROPOSER_FAST_FINALITY_PROVING_LIMIT`,
+    /// unchallenged games without one (up to `OP_ZK_PROPOSER_FAST_FINALITY_PROVING_LIMIT`,
     /// counting ALL in-flight proving tasks), then skips creation while at
     /// that capacity: never create games faster than they can be proven.
     ///
@@ -2590,6 +3899,7 @@ impl Proposer {
         &self,
         planned: &mut Vec<OperationSummary>,
         deduplicated: &mut HashSet<TaskDeduplicationKey>,
+        ancestry_decision: AncestryDecision,
     ) -> Result<(bool, u64, u32)> {
         if self.config.fast_finality_mode {
             let mut active_proving = deduplicated
@@ -2598,10 +3908,9 @@ impl Proposer {
                 .count() as u64;
             if active_proving < self.config.fast_finality_proving_limit.get() {
                 let known_prestates = self.prestates.known_prestates().await;
-                let candidates = self.state.read().await.fast_finality_candidates();
-                for (index, game_address, deadline, prestate, creator, registry_address) in
-                    candidates
-                {
+                let candidates =
+                    self.state.read().await.fast_finality_candidates(self.proposer_address);
+                for (index, game_address, deadline, prestate, registry_address) in candidates {
                     if active_proving >= self.config.fast_finality_proving_limit.get() {
                         tracing::debug!(
                             active = active_proving,
@@ -2609,20 +3918,12 @@ impl Proposer {
                         );
                         break;
                     }
-                    if creator != self.proposer_address {
-                        tracing::debug!(
-                            game_address = ?game_address,
-                            creator = ?creator,
-                            "Skipping fast finality: game created by another proposer"
-                        );
-                        continue;
-                    }
                     if deduplicated.contains(&TaskDeduplicationKey::Proving(game_address)) {
                         continue;
                     }
                     if !known_prestates.contains(&prestate) {
-                        // Not ours to prove (prestate-based ownership, #22111);
-                        // an unchallenged foreign game is unremarkable.
+                        // A game we cannot prove (unknown or poisoned prestate); defense of a
+                        // challenged one alarms separately.
                         tracing::debug!(
                             game_address = ?game_address,
                             "Skipping fast finality: unknown prestate"
@@ -2634,7 +3935,7 @@ impl Proposer {
                     }
                     if self
                         .l1_view
-                        .game_standing(game_address, registry_address)
+                        .game_standing(game_address, registry_address, BlockId::latest())
                         .await?
                         .disallowed()
                     {
@@ -2682,12 +3983,37 @@ impl Proposer {
             return Ok((false, 0, u32::MAX));
         }
 
-        // Skip creation if the registered prestate is not in the known set.
-        if !self.registered_prestate_known().await? {
+        // Skip creation if the registered verifier or prestate is unusable.
+        if !self.registered_args_usable_for_creation().await? {
             return Ok((false, 0, u32::MAX));
         }
 
-        let (canonical_head_sequence_number, parent_game_index) = {
+        let (baseline_sequence_number, parent_game_index) = if ancestry_decision ==
+            AncestryDecision::UnsupportedAnchor
+        {
+            let head = self.l1_view.latest_head().await?.context("latest L1 head unavailable")?;
+            let block = BlockId::hash(head.hash);
+            let anchor_address = self.l1_view.registered_anchor_game(block).await?;
+            if anchor_address == Address::ZERO ||
+                self.l1_view.game_type(anchor_address, block).await? == ZK_GAME_TYPE
+            {
+                return Ok((false, 0, u32::MAX));
+            }
+            let args = self.l1_view.registered_game_args(block).await?;
+            let anchor = self.l1_view.anchor_root(args.anchor_state_registry, block).await?;
+            if anchor.root == B256::ZERO {
+                bail!("registered anchor root is zero");
+            }
+            let boundary = u64::try_from(anchor.sequence_number)
+                .context("registered anchor sequence number exceeds u64")?;
+            let cached_head = {
+                let state = self.state.read().await;
+                state.canonical_head_index.and(state.canonical_head_sequence_number).unwrap_or(0)
+            };
+            let last_created =
+                self.creation_guard.lock().await.as_ref().map_or(0, |guard| guard.sequence_number);
+            (boundary.max(cached_head).max(last_created), u32::MAX)
+        } else {
             let state = self.state.read().await;
 
             let Some(canonical_head_sequence_number) = state.canonical_head_sequence_number else {
@@ -2709,13 +4035,26 @@ impl Proposer {
         };
 
         let max_proposable = self.max_proposable_timestamp().await?;
-        let Some(next_sequence_number) = next_proposal_timestamp(
-            canonical_head_sequence_number,
-            self.config.proposal_interval_seconds,
-            max_proposable,
-        ) else {
+        let interval = self.config.proposal_interval_seconds;
+        let next_sequence_number = if ancestry_decision == AncestryDecision::UnsupportedAnchor {
+            // Every game here is a root from the anchor, so no cap bounds its span. The latest
+            // point on a stable interval grid lets a restart find and adopt an unconfirmed own
+            // root.
+            max_proposable
+                .checked_sub(baseline_sequence_number)
+                .map(|elapsed| baseline_sequence_number + elapsed / interval * interval)
+                .filter(|&next| next > baseline_sequence_number)
+        } else {
+            next_proposal_timestamp(
+                baseline_sequence_number,
+                interval,
+                self.config.max_proposal_span_intervals.get(),
+                max_proposable,
+            )
+        };
+        let Some(next_sequence_number) = next_sequence_number else {
             tracing::debug!(
-                head = canonical_head_sequence_number,
+                head = baseline_sequence_number,
                 max_proposable,
                 "Skipping game creation: proposal interval not elapsed under safety bound"
             );
@@ -2724,18 +4063,73 @@ impl Proposer {
 
         // Guard against duplicate creation when the pinned cache lags behind the tip.
         // If we recently created a game at or beyond this sequence number, skip until the
-        // cache catches up and advances canonical_head_sequence_number.
-        let last_created = self.last_created_game_l2_sequence_number.load(Ordering::Relaxed);
-        if last_created > 0 && next_sequence_number <= last_created {
+        // cache catches up or the game is gone from L1 (see `release_creation_guard_if_dropped`).
+        let guarded = self.creation_guard.lock().await.as_ref().map(|guard| guard.sequence_number);
+        if let Some(guarded) = guarded &&
+            next_sequence_number <= guarded &&
+            !self.release_creation_guard_if_dropped().await?
+        {
             tracing::debug!(
                 next_sequence_number,
-                last_created,
-                "Skipping game creation: recently created game not yet visible in pinned cache"
+                guarded,
+                "Skipping game creation: recently created game not yet cached or released"
             );
             return Ok((false, 0, u32::MAX));
         }
 
         Ok((true, next_sequence_number, parent_game_index))
+    }
+
+    /// Releases the creation guard once its game is gone from L1. Returns whether it released.
+    ///
+    /// For an uncached game only: keeps the guard while a transaction of ours is pooled or a
+    /// usable game holds the uuid, following that game to a new address (our create re-included,
+    /// since factory addresses commit to the parent block hash, or a copy, which is adopted), and
+    /// releases it when the uuid is free or holds an unusable game.
+    async fn release_creation_guard_if_dropped(&self) -> Result<bool> {
+        let Some(guard) = self.creation_guard.lock().await.clone() else {
+            return Ok(false);
+        };
+        let tracked = {
+            let state = self.state.read().await;
+            state.games.values().any(|game| game.address == guard.address) ||
+                state.pending_games.values().any(|game| game.address == guard.address)
+        };
+        if tracked {
+            return Ok(false);
+        }
+        // Pool first: a create that lands between the two reads then shows in the lookup. A
+        // pending count below the latest only comes from inconsistent reads (a lagging or
+        // load-balanced backend), so it keeps the guard too.
+        let nonces = self.l1_view.nonce_state(self.proposer_address).await?;
+        if nonces.pending != nonces.latest {
+            return Ok(false);
+        }
+        let existing = self.l1_view.game_by_uuid(guard.root_claim, guard.extra_data).await?;
+        if existing == guard.address {
+            return Ok(false);
+        }
+        if existing != Address::ZERO &&
+            let Some(adoption) = self.uuid_occupant(existing, guard.sequence_number).await?
+        {
+            let mut state = self.state.write().await;
+            let mut current = self.creation_guard.lock().await;
+            if let Some(current) =
+                current.as_mut().filter(|current| current.address == guard.address)
+            {
+                tracing::info!(
+                    from = ?guard.address,
+                    to = ?existing,
+                    ?adoption,
+                    "Creation guard followed the game at its uuid"
+                );
+                current.address = existing;
+                state.adopt(existing, adoption);
+            }
+            return Ok(false);
+        }
+        self.reset_creation_guard(Some(guard.address), "tracked creation is no longer on L1").await;
+        Ok(true)
     }
 
     /// Returns the highest timestamp currently proposable under the
@@ -2809,7 +4203,7 @@ impl Proposer {
         deduplicated: &mut HashSet<TaskDeduplicationKey>,
     ) -> Result<bool> {
         let known_prestates = self.prestates.known_prestates().await;
-        let candidates = self.state.read().await.challenged_candidates();
+        let candidates = self.state.read().await.challenged_candidates(&self.owned_creators);
 
         let mut active_defense_tasks = {
             let tasks = self.tasks.lock().await;
@@ -2866,7 +4260,12 @@ impl Proposer {
                 continue;
             }
 
-            if self.l1_view.game_standing(game_address, registry_address).await?.disallowed() {
+            if self
+                .l1_view
+                .game_standing(game_address, registry_address, BlockId::latest())
+                .await?
+                .disallowed()
+            {
                 tracing::warn!(
                     game_index = %index,
                     ?game_address,
@@ -2914,7 +4313,7 @@ impl Proposer {
             return Ok(true);
         }
 
-        match self.l1_view.proof_status(game_address).await {
+        let observed_status = match self.l1_view.proof_status(game_address).await {
             Ok(status) => match ProposalStatus::try_from(status) {
                 Ok(
                     ProposalStatus::UnchallengedAndValidProofProvided |
@@ -2928,13 +4327,14 @@ impl Proposer {
                     self.proof_engine.clear(game_address);
                     return Ok(true);
                 }
-                Ok(_) => {}
+                Ok(status) => Some(status),
                 Err(e) => {
                     tracing::warn!(
                         ?game_address,
                         error = %e,
                         "Pre-flight proposal status decode failed, proceeding with proving"
                     );
+                    None
                 }
             },
             Err(e) => {
@@ -2943,8 +4343,9 @@ impl Proposer {
                     error = ?e,
                     "Pre-flight proposal status check failed, proceeding with proving"
                 );
+                None
             }
-        }
+        };
 
         let now = self
             .l1_view
@@ -2967,6 +4368,11 @@ impl Proposer {
                     now,
                     "Game proving deadline passed, cannot prove"
                 );
+                if let Some(status) = observed_status &&
+                    (status == ProposalStatus::Challenged) == is_defense
+                {
+                    self.record_deadline_for_address(game_address, status, deadline, now).await;
+                }
                 self.proof_engine.clear(game_address);
                 return Ok(true);
             }
@@ -2987,10 +4393,10 @@ impl Proposer {
         &self,
         game_index: U256,
         game_address: Address,
-        result: Result<()>,
+        result: Result<TaskSuccess>,
     ) -> Result<TaskSuccess> {
         match result {
-            Ok(()) => Ok(TaskSuccess::Completed),
+            Ok(success) => Ok(success),
             Err(err) if is_unprovable(&err) => {
                 tracing::error!(
                     ?game_address,
@@ -3004,21 +4410,13 @@ impl Proposer {
                     .get(&game_index)
                     .is_some_and(|game| game.address == game_address)
                 {
-                    let guarded_addr = *self.last_created_game_address.lock().await;
-                    if guarded_addr != Address::ZERO &&
-                        state.descendants_of(game_index).iter().any(|index| {
-                            state.games.get(index).is_some_and(|game| game.address == guarded_addr)
-                        })
-                    {
-                        self.last_created_game_l2_sequence_number.store(0, Ordering::Relaxed);
-                        *self.last_created_game_address.lock().await = Address::ZERO;
-                        tracing::info!(
-                            ?guarded_addr,
-                            root_index = %game_index,
-                            "Reset creation guard: tracked game removed with unprovable subtree"
-                        );
-                    }
-                    state.invalidate_subtree(game_index)
+                    let blocked_addresses = state.invalidate_subtree(game_index);
+                    self.reset_creation_guard_for_removed_games(
+                        &blocked_addresses,
+                        "tracked game blocked with unprovable subtree",
+                    )
+                    .await;
+                    blocked_addresses
                 } else {
                     vec![game_address]
                 };
@@ -3030,12 +4428,15 @@ impl Proposer {
                 Ok(TaskSuccess::TerminallyUnprovable)
             }
             Err(err) => {
-                let can_retry =
-                    self.state.read().await.games.get(&game_index).is_some_and(|game| {
+                let can_retry = {
+                    let state = self.state.read().await;
+                    state.games.get(&game_index).is_some_and(|game| {
                         game.address == game_address &&
+                            state.ancestry_eligible(game) &&
                             game.status == GameStatus::InProgress &&
                             awaiting_proof(game.proposal_status)
-                    });
+                    })
+                };
                 if !can_retry {
                     self.proof_engine.clear(game_address);
                 }
@@ -3045,42 +4446,57 @@ impl Proposer {
     }
 
     #[tracing::instrument(name = "[[Proving]]", skip(self), fields(game_address = ?game_address))]
-    async fn prove_game(&self, game_address: Address) -> Result<()> {
+    async fn prove_game(&self, game_address: Address) -> Result<TaskSuccess> {
         let start_time = Instant::now();
 
-        // The game's prestate selects the proving programs; a game that
-        // left the cache mid-flight (e.g. subtree removal) is not proven.
+        // Games with disallowed ancestry remain cached for lifecycle work but
+        // must not start or continue proof generation.
         let prestate = {
             let state = self.state.read().await;
             state
                 .games
                 .values()
-                .find(|game| game.address == game_address)
+                .find(|game| game.address == game_address && state.ancestry_eligible(game))
                 .map(|game| game.absolute_prestate)
         };
         let Some(prestate) = prestate else {
-            tracing::info!(?game_address, "Game no longer tracked; abandoning its proving");
-            return Ok(());
+            tracing::info!(?game_address, "Game is not ancestry-eligible; abandoning its proving");
+            return Ok(TaskSuccess::Completed);
         };
 
         let proof_inputs = self.l1_view.proof_inputs(game_address).await?;
-        let keys = match self.config.proof_provider {
-            ProofProviderKind::Network => {
-                Some(self.prestates.proof_keys(prestate, self.config.proof_provider).await?)
-            }
-            ProofProviderKind::Mock => None,
+        // Each game keeps the verifier it was created with. A game on a verifier for another
+        // circuit cannot be proven by this SDK at all, so give it up before buying a proof.
+        // Reported as terminally unprovable, but not through `GameUnprovable`: its claim may
+        // still be valid, it must stay tracked so it can resolve and pay out, and its children
+        // carry their own verifiers.
+        if !self.verifier_compatible(proof_inputs.verifier).await? {
+            tracing::error!(
+                ?game_address,
+                "Game verifier rejects this SDK's proofs; giving up on proving it"
+            );
+            ProposerGauge::GameUnprovable.increment(1.0);
+            self.undefendable.lock().await.insert(game_address);
+            return Ok(TaskSuccess::TerminallyUnprovable);
+        }
+        let keys = if self.config.proof_provider.proves_with_sp1() {
+            Some(self.prestates.proof_keys(prestate, self.config.proof_provider).await?)
+        } else {
+            None
         };
 
         let inputs = self.game_proof_inputs(proof_inputs, prestate);
         let responses = fetch_span_responses(self.superroot_source.as_ref(), &inputs).await?;
         let proof_bytes = self.proof_engine.prove(game_address, keys, inputs, responses).await?;
 
-        // Pre-submit re-check: proving can take long; avoid a guaranteed
-        // revert when the game was proven by someone else, resolved, hit
-        // its deadline, or was evicted (parent lost) meanwhile.
-        if !self.pre_submit_checks(game_address).await? {
-            self.proof_engine.clear(game_address);
-            return Ok(());
+        match self.pre_submit_checks(game_address).await? {
+            ActionEligibility::Eligible => {}
+            // Keep the cached proof for reuse after sync.
+            ActionEligibility::Deferred => return Ok(TaskSuccess::Completed),
+            ActionEligibility::Ineligible => {
+                self.proof_engine.clear(game_address);
+                return Ok(TaskSuccess::Completed);
+            }
         }
 
         let transaction_hash = self.action_executor.prove_game(game_address, proof_bytes).await?;
@@ -3094,7 +4510,7 @@ impl Proposer {
             duration_s = start_time.elapsed().as_secs_f64(),
             "Game proven successfully"
         );
-        Ok(())
+        Ok(TaskSuccess::Completed)
     }
 
     const fn game_proof_inputs(
@@ -3114,24 +4530,28 @@ impl Proposer {
         }
     }
 
-    /// Final checks before submitting a `prove()` transaction. Returns false
-    /// when submission should be skipped (all three legs log why):
-    /// 1. the game is still tracked (subtree removal on a lost parent evicts descendants, and
-    ///    `prove()` reverts `InvalidParentGame`; a residual on-chain-but-unsynced parent loss still
-    ///    reverts harmlessly and is caught by the tx status check);
-    /// 2. `claimData` at `latest` still awaits a proof (`Unchallenged` or `Challenged`; a challenge
-    ///    landing mid-proof does not invalidate the proof - the public values bind the signer, not
-    ///    the status - and the reverse reorg is equally fine);
-    /// 3. the game's deadline has not passed (the challenge deadline while `Unchallenged`, the
-    ///    prove deadline once challenged; `claimData` at `latest` reflects the rewrite).
-    async fn pre_submit_checks(&self, game_address: Address) -> Result<bool> {
-        let tracked = {
+    /// Checks whether a prepared proof may be submitted or must wait for ancestry synchronization.
+    async fn pre_submit_checks(&self, game_address: Address) -> Result<ActionEligibility> {
+        let game_index = {
             let state = self.state.read().await;
-            state.games.values().any(|game| game.address == game_address)
+            state
+                .games
+                .values()
+                .find(|game| game.address == game_address && state.ancestry_eligible(game))
+                .map(|game| game.index)
         };
-        if !tracked {
-            tracing::info!(?game_address, "Skipping prove(): game evicted mid-proving");
-            return Ok(false);
+        let Some(game_index) = game_index else {
+            tracing::info!(?game_address, "Skipping prove(): game is not ancestry-eligible");
+            return Ok(ActionEligibility::Ineligible);
+        };
+        let eligibility = self.latest_ancestry_eligibility(game_index, game_address, true).await?;
+        if eligibility != ActionEligibility::Eligible {
+            tracing::info!(
+                ?game_address,
+                ?eligibility,
+                "Skipping prove(): ancestry check did not permit submission"
+            );
+            return Ok(eligibility);
         }
 
         let claim = self.l1_view.game_claim(game_address, BlockId::latest()).await?;
@@ -3142,16 +4562,7 @@ impl Proposer {
                 ?status,
                 "Skipping prove(): game no longer awaiting a proof"
             );
-            return Ok(false);
-        }
-
-        let registry = self.l1_view.anchor_state_registry(game_address).await?;
-        if self.l1_view.game_standing(game_address, registry).await?.disallowed() {
-            tracing::warn!(
-                ?game_address,
-                "Skipping prove(): game became blacklisted or retired while proving"
-            );
-            return Ok(false);
+            return Ok(ActionEligibility::Ineligible);
         }
 
         let now = self
@@ -3160,16 +4571,17 @@ impl Proposer {
             .await
             .context("failed to fetch latest L1 block for game deadline")?;
         if now > claim.deadline {
+            self.record_deadline_for_address(game_address, status, claim.deadline, now).await;
             tracing::warn!(
                 ?game_address,
                 deadline = claim.deadline,
                 now,
                 "Skipping prove(): game deadline passed mid-proving"
             );
-            return Ok(false);
+            return Ok(ActionEligibility::Ineligible);
         }
 
-        Ok(true)
+        Ok(ActionEligibility::Eligible)
     }
 }
 
@@ -3231,6 +4643,14 @@ pub enum GameFetchResult {
         /// Address of the rejected game.
         game_address: Address,
     },
+    /// A proposer-created game retained outside the eligible DAG only to
+    /// finish claiming its refunded creation bond.
+    LifecycleOnly {
+        /// Address of the retained game.
+        game_address: Address,
+        /// Claim deadline of the game (L1 timestamp, seconds).
+        deadline: u64,
+    },
     /// Game is invalid
     InvalidGame {
         /// Factory index of the invalid game.
@@ -3238,7 +4658,8 @@ pub enum GameFetchResult {
     },
     /// The game's timestamp is not yet safe from this node's view, so it
     /// cannot be validated. It remains outside the DAG and is re-validated
-    /// each sync until data appears or the horizon expires.
+    /// each sync until data appears or the horizon expires. Only games from
+    /// owned creators are pending.
     Pending {
         /// Factory index of the pending game.
         index: U256,
@@ -3251,9 +4672,11 @@ pub enum GameFetchResult {
         /// Claim deadline of the game (L1 timestamp, seconds), used by the
         /// pending eviction cutoff.
         deadline: u64,
-        /// The game's `absolutePrestate()`: owned (usable-prestate) games
-        /// are exempt from pending eviction.
+        /// The game's `absolutePrestate()`: games of owned creators with a
+        /// known prestate are exempt from pending eviction.
         prestate: B256,
+        /// The game's creator.
+        creator: Address,
     },
     /// Game was already present in the cache
     AlreadyExists,
@@ -3308,20 +4731,23 @@ impl From<U256> for Cursor {
     }
 }
 
-/// Picks the sequence number for the next proposal, or `None` when the
-/// proposal interval has not elapsed under the safety bound.
+/// Picks the sequence number for the next proposal, or `None` when the proposal interval has
+/// not elapsed under the safety bound.
 ///
-/// Normally `head + interval` (fixed grid); when the head lags the bound by
-/// two or more intervals, jumps to `max_proposable` directly (catch-up), so a
-/// restart after downtime - or a devstack time-travel warp - yields one game
-/// per tick instead of a crawl across the gap.
-pub fn next_proposal_timestamp(head: u64, interval: u64, max_proposable: u64) -> Option<u64> {
-    let next = head.checked_add(interval)?;
-    if next > max_proposable {
-        return None;
-    }
-    if max_proposable.saturating_sub(head) >= interval.saturating_mul(2) {
-        Some(max_proposable)
+/// Normally `head + interval` (fixed grid). When the head lags the bound by two or more
+/// intervals, the game reaches toward `max_proposable` but spans at most `max_span_intervals`
+/// intervals, so the proposer catches up when one game takes longer than an interval to create
+/// or prove. Root games can exceed the cap; see the README's proposer section.
+pub fn next_proposal_timestamp(
+    head: u64,
+    interval: u64,
+    max_span_intervals: u64,
+    max_proposable: u64,
+) -> Option<u64> {
+    let next = head.checked_add(interval).filter(|&next| next <= max_proposable)?;
+    if max_proposable - head >= interval.saturating_mul(2) {
+        let max_span = interval.saturating_mul(max_span_intervals);
+        Some(max_proposable.min(head.saturating_add(max_span)))
     } else {
         Some(next)
     }
@@ -3336,20 +4762,23 @@ pub fn advance_collision_timestamp(current: u64, max_proposable: u64) -> Option<
     (next <= max_proposable).then_some(next)
 }
 
-/// Action to take for an owned `DefenderWins` game in the two-phase
+/// Action to take for a resolved cached game in the two-phase
 /// `DelayedWETH` claim flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BondClaimAction {
     /// Phase (a): credit remains and the game is finalized - call
-    /// `claimCredit` to zero the credit and unlock the WETH withdrawal    /// (claimCredit's
-    /// implicit closeGame reverts before finality).
+    /// `claimCredit` to zero the credit and unlock the WETH withdrawal
+    /// (claimCredit's implicit closeGame reverts before finality).
     Unlock,
+    /// The game is finalized but still open and owes this proposer nothing -
+    /// call `claimCredit` so its implicit `closeGame` fixes the distribution mode.
+    Close,
     /// Phase (b): a withdrawal is recorded and the WETH delay has elapsed
     /// in CHAIN time - call `claimCredit` again for the payout.
     Payout,
-    /// Nothing actionable yet (unfinalized credit, or immature withdrawal).
+    /// Nothing actionable yet (unfinalized game, or immature withdrawal).
     Wait,
-    /// No credit and no pending withdrawal - the game can be evicted.
+    /// Closed, with no credit and no pending withdrawal - the game can be evicted.
     Done,
 }
 
@@ -3359,6 +4788,7 @@ pub enum BondClaimAction {
 /// diverges from chain time under devstack time travel.
 pub fn bond_claim_action(
     is_finalized: bool,
+    closed: bool,
     credit: U256,
     withdrawal_amount: U256,
     withdrawal_ts: u64,
@@ -3372,7 +4802,7 @@ pub fn bond_claim_action(
         return BondClaimAction::Payout;
     }
     if is_finalized && credit == U256::ZERO && withdrawal_amount == U256::ZERO {
-        return BondClaimAction::Done;
+        return if closed { BondClaimAction::Done } else { BondClaimAction::Close };
     }
     BondClaimAction::Wait
 }
@@ -3384,18 +4814,10 @@ pub fn withdrawal_matured(withdrawal_ts: u64, weth_delay: u64, l1_now: u64) -> b
         withdrawal_ts.checked_add(weth_delay).is_some_and(|deadline| l1_now >= deadline)
 }
 
-/// Returns whether a game deadline is beyond the maximum allowed lag from
-/// the anchor deadline (the walk stop condition and the pending-eviction
-/// cutoff share this rule).
-pub const fn beyond_deadline_lag(anchor_deadline: u64, game_deadline: u64) -> bool {
-    anchor_deadline.abs_diff(game_deadline) > MAX_GAME_DEADLINE_LAG
-}
-
-/// Returns whether a pending game's deadline is more than the maximum lag
-/// behind the anchor deadline. This is one-sided: a game ahead of a stalled
-/// anchor may still have an open challenge window and remains re-checkable.
-pub const fn pending_evictable(anchor_deadline: u64, game_deadline: u64) -> bool {
-    game_deadline.saturating_add(MAX_GAME_DEADLINE_LAG) < anchor_deadline
+/// Returns whether a game deadline is more than the maximum allowed lag
+/// behind the anchor deadline.
+pub const fn beyond_deadline_lag(anchor_deadline: u64, game_deadline: u64, max_lag: u64) -> bool {
+    game_deadline.saturating_add(max_lag) < anchor_deadline
 }
 
 /// Policy for game creation when the registered prestate's programs cannot
@@ -3413,7 +4835,7 @@ pub enum UnknownPrestatePolicy {
 pub const UNKNOWN_PRESTATE_POLICY: UnknownPrestatePolicy = UnknownPrestatePolicy::Pause;
 
 /// How long a failed prestate artifact load is cached before the next fetch
-/// attempt. Bounds `KONA_SP1_PROPOSER_PRESTATES_URL` traffic and log noise for genuinely
+/// attempt. Bounds `OP_ZK_PROPOSER_PRESTATES_URL` traffic and log noise for genuinely
 /// unknown prestates while keeping them retryable: an operator can publish
 /// artifacts later and the proposer self-heals without a restart.
 pub const UNKNOWN_PRESTATE_RETRY: Duration = Duration::from_secs(60);
@@ -3423,10 +4845,10 @@ pub const UNKNOWN_PRESTATE_RETRY: Duration = Duration::from_secs(60);
 pub struct PrestateEntry {
     programs: Arc<PrestatePrograms>,
     /// Lazily initialized proving keys and the vkey-verification verdict
-    /// (network mode only; mock mode never initializes this). A stored
-    /// `Err` poisons the entry: setup already ran and the aggregation ELF
-    /// does not hash to the prestate (or setup itself failed), so the
-    /// outcome is deterministic and never retried.
+    /// (SP1 providers only; mock mode never initializes this). A stored
+    /// `Err` poisons the entry: setup already ran and a vkey check failed
+    /// (or setup itself failed), so the outcome is deterministic and never
+    /// retried.
     keys: OnceCell<Result<Arc<ProofKeys>, PrestateKeyError>>,
     /// One-shot latch claiming the right to start background key setup for
     /// this entry (see `try_kick_key_setup`).
@@ -3446,6 +4868,15 @@ pub enum PrestateKeyError {
         /// The verifying-key hash the aggregation ELF actually has.
         actual: B256,
     },
+    /// A program ELF does not hold the verifying key of the program it verifies exactly once.
+    PinnedVkeyMismatch {
+        /// The program whose ELF must pin the key.
+        program: &'static str,
+        /// The bytes32 hash of the pinned program's verifying key.
+        vkey: String,
+        /// How many times the ELF holds the key.
+        occurrences: usize,
+    },
     /// SP1 proving-key setup failed.
     Setup(String),
 }
@@ -3457,6 +4888,10 @@ impl std::fmt::Display for PrestateKeyError {
                 f,
                 "aggregation ELF verifying key {actual} does not hash to prestate {expected}"
             ),
+            Self::PinnedVkeyMismatch { program, vkey, occurrences } => write!(
+                f,
+                "{program} ELF holds verifying key {vkey} {occurrences} times, expected exactly once"
+            ),
             Self::Setup(err) => write!(f, "SP1 proving-key setup failed: {err}"),
         }
     }
@@ -3464,8 +4899,43 @@ impl std::fmt::Display for PrestateKeyError {
 
 impl std::error::Error for PrestateKeyError {}
 
+/// Checks that `programs` are the programs that `prestate` pins: the aggregation vkey hashes to
+/// `prestate`, the aggregation ELF pins the super-range vkey, and the super-range ELF pins the
+/// log-commitment vkey, each exactly once. SP1 execution does not bind deferred proofs to the
+/// guest's digests, so only this check finds a mismatch before a proof request.
+fn verify_vkeys(
+    prestate: B256,
+    programs: &PrestatePrograms,
+    keys: &ProofKeys,
+) -> Result<(), PrestateKeyError> {
+    let actual = B256::from(keys.agg_vk.bytes32_raw());
+    if actual != prestate {
+        return Err(PrestateKeyError::VkeyMismatch { expected: prestate, actual });
+    }
+    for (program, elf, pinned) in [
+        ("super-aggregation", &programs.aggregation_elf, &keys.range_vk),
+        ("super-range", &programs.range_elf, &keys.log_vk),
+    ] {
+        let occurrences = pinned_vkey_occurrences(elf, &pinned.hash_u32());
+        if occurrences != 1 {
+            return Err(PrestateKeyError::PinnedVkeyMismatch {
+                program,
+                vkey: pinned.bytes32(),
+                occurrences,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The occurrences in `elf` of `vkey` as a guest embeds it: its words in little-endian order.
+fn pinned_vkey_occurrences(elf: &[u8], vkey: &[u32; 8]) -> usize {
+    let needle: Vec<u8> = vkey.iter().flat_map(|word| word.to_le_bytes()).collect();
+    elf.windows(needle.len()).filter(|window| *window == needle.as_slice()).count()
+}
+
 /// Prestate program cache: loaded ELFs keyed by `absolutePrestate()` hash,
-/// fetched from the base `KONA_SP1_PROPOSER_PRESTATES_URL` on demand, plus per-prestate SP1
+/// fetched from the base `OP_ZK_PROPOSER_PRESTATES_URL` on demand, plus per-prestate SP1
 /// proving keys for the defend path.
 ///
 /// The artifact directory is consulted live on every cache miss (subject to
@@ -3501,7 +4971,7 @@ impl PrestateCache {
     }
 
     /// Loads program ELFs unless a recent miss is cached. An unpoisoned
-    /// loaded entry returns true even when network proving keys are not
+    /// loaded entry returns true even when SP1 proving keys are not
     /// initialized; `prestate_usable_for_creation` applies that separate
     /// creation gate.
     ///
@@ -3547,6 +5017,7 @@ impl PrestateCache {
                     prestate = %prestate,
                     aggregation_elf_bytes = programs.aggregation_elf.len(),
                     range_elf_bytes = programs.range_elf.len(),
+                    log_commitment_elf_bytes = programs.log_commitment_elf.len(),
                     "Loaded prestate programs"
                 );
                 self.misses.write().await.remove(&prestate);
@@ -3576,9 +5047,9 @@ impl PrestateCache {
         }
     }
 
-    /// The loaded programs for `prestate`, if present. The defend path
-    /// proves with these.
-    pub async fn programs(&self, prestate: B256) -> Option<Arc<PrestatePrograms>> {
+    /// Test-only: the loaded programs for `prestate`, if present.
+    #[cfg(test)]
+    pub(crate) async fn programs(&self, prestate: B256) -> Option<Arc<PrestatePrograms>> {
         self.programs.read().await.get(&prestate).map(|entry| entry.programs.clone())
     }
 
@@ -3595,9 +5066,20 @@ impl PrestateCache {
         );
     }
 
+    /// Test-only: whether background key setup has been kicked for `prestate`, i.e. whether
+    /// the creation gate got past its cheaper checks to the prestate verdict.
+    #[cfg(test)]
+    pub(crate) async fn setup_kicked_for_tests(&self, prestate: B256) -> bool {
+        self.programs
+            .read()
+            .await
+            .get(&prestate)
+            .is_some_and(|entry| entry.setup_kicked.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     /// Snapshot of the prestates the proposer can currently prove: loaded
-    /// artifacts whose proving keys are not poisoned. This set defines
-    /// game ownership (prove = resolve = claim set).
+    /// artifacts whose proving keys are not poisoned. Defending or resolving
+    /// an owned game needs one; claims do not.
     pub async fn known_prestates(&self) -> HashSet<B256> {
         self.programs
             .read()
@@ -3633,21 +5115,17 @@ impl PrestateCache {
     }
 
     /// Returns the proving keys for `prestate`, running SP1 key setup on first
-    /// use in network mode.
+    /// use with an SP1 provider.
     ///
     /// Setup takes tens of seconds per ELF. The entry is cloned before setup
-    /// so no map guard blocks cache readers or writers. The aggregation
-    /// verifying key must hash to `prestate`; otherwise the entry is poisoned
-    /// and excluded from [`Self::known_prestates`].
+    /// so no map guard blocks cache readers or writers. When `verify_vkeys`
+    /// fails, the entry is poisoned and excluded from [`Self::known_prestates`].
     pub async fn proof_keys(
         &self,
         prestate: B256,
         kind: ProofProviderKind,
     ) -> Result<Arc<ProofKeys>> {
-        anyhow::ensure!(
-            kind == ProofProviderKind::Network,
-            "proving keys are unavailable in mock mode"
-        );
+        anyhow::ensure!(kind.proves_with_sp1(), "proving keys are unavailable in mock mode");
         let entry = self
             .programs
             .read()
@@ -3660,22 +5138,19 @@ impl PrestateCache {
             .keys
             .get_or_init(|| async move {
                 match setup_proof_keys(&programs).await {
-                    Ok(keys) => {
-                        let actual = B256::from(keys.agg_vk.bytes32_raw());
-                        if actual == prestate {
-                            Ok(Arc::new(keys))
-                        } else {
+                    Ok(keys) => match verify_vkeys(prestate, &programs, &keys) {
+                        Ok(()) => Ok(Arc::new(keys)),
+                        Err(err) => {
                             tracing::error!(
                                 prestate = %prestate,
-                                vkey = %actual,
-                                "Aggregation ELF does not hash to the on-chain prestate; \
-                                 games with this prestate cannot be defended with the \
-                                 published artifacts"
+                                error = %err,
+                                "Prestate artifacts fail vkey verification; games with this \
+                                 prestate cannot be defended with the published artifacts"
                             );
                             ProposerGauge::PrestateVkeyMismatch.increment(1.0);
-                            Err(PrestateKeyError::VkeyMismatch { expected: prestate, actual })
+                            Err(err)
                         }
-                    }
+                    },
                     Err(err) => Err(PrestateKeyError::Setup(err.to_string())),
                 }
             })
@@ -3687,7 +5162,7 @@ impl PrestateCache {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         sync::{
             Arc, Mutex as StdMutex,
             atomic::{AtomicU64, Ordering as AtomicOrdering},
@@ -3695,7 +5170,7 @@ mod tests {
     };
 
     use alloy_eips::BlockId;
-    use alloy_primitives::{Address, B256, U256};
+    use alloy_primitives::{Address, B256, U256, address, b256};
     use alloy_provider::{ProviderBuilder, mock::Asserter};
     use alloy_rpc_types_eth::Block;
     use alloy_signer_local::PrivateKeySigner;
@@ -3704,23 +5179,28 @@ mod tests {
     use kona_sp1_super_range_executor::{
         BlockId as SuperBlockId, SuperRootAtTimestampResponse, SuperRootResponseData, SuperV1,
     };
+    use tokio::sync::Barrier;
 
     use super::{
-        ClaimPreflightDecision, CompactGameSummary, Cursor, DEADLINE_WARNING_DIVISOR,
-        DeadlineStatus, Game, GameFetchResult, GameSyncAction, GameSyncFacts, GameSyncRetention,
-        MAX_GAME_DEADLINE_LAG, OperationSummary, PrestateCache, Proposer, ProposerState,
-        ProvingPurpose, SyncDisposition, TaskDeduplicationKey, TaskId, TaskSuccess, awaiting_proof,
-        check_deadline_status, classify_claim_preflight, classify_game_sync,
+        ActionEligibility, AncestryDecision, ClaimPreflightDecision, CompactGameSummary,
+        CreationGuard, Cursor, DEADLINE_WARNING_DIVISOR, DeadlineStatus, Game, GameFetchResult,
+        GameSyncAction, GameSyncFacts, GameSyncRetention, InFlightCreation, LastSuccessfulSync,
+        MAX_GAME_DEADLINE_LAG, OperationSummary, PrestateCache, Proposer, ProposerGauge,
+        ProposerState, ProvingPurpose, SyncDisposition, TaskDeduplicationKey, TaskId, TaskSuccess,
+        awaiting_proof, check_deadline_status, classify_claim_preflight, classify_game_sync,
         next_proposal_timestamp,
     };
     use crate::{
-        ZK_GAME_TYPE,
+        TxErrorExt, ZK_GAME_TYPE,
         adapters::ProductionL1View,
         config::{
-            PrestatePrograms, ProofProviderConfig, ProofProviderKind, ProposalSafety,
-            ProposerConfig, RangeSplitCount,
+            AGGREGATION_ARTIFACT_SUFFIX, LOG_COMMITMENT_ARTIFACT_SUFFIX, PrestatePrograms,
+            ProofProviderConfig, ProofProviderKind, ProposalSafety, ProposerConfig,
+            RANGE_ARTIFACT_SUFFIX, RangeSplitCount,
         },
-        contract::{DisputeGameFactory, GameStatus, ProposalStatus, ZKGameArgs},
+        contract::{
+            BondDistributionMode, DisputeGameFactory, GameStatus, ProposalStatus, ZKGameArgs,
+        },
         ports::{
             ActionExecutor, AnchorRoot, BondState, ClaimPreflight, FactoryGame, GameClaim,
             GameCreationReceipt, GameIdentity, GameLifecycle, GameStanding, GameValidity,
@@ -3730,6 +5210,7 @@ mod tests {
         prover::{MockProofProvider, ProofKeys, ProofProvider},
         proving::GameProofInputs,
         signer::{Signer, SignerLock},
+        verifier::expected_verifier_hash,
     };
 
     struct TestQueryTime(u64);
@@ -3788,17 +5269,22 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RecordingProofEngine {
+    pub(super) struct RecordingProofEngine {
         calls: StdMutex<Vec<(GameProofInputs, Vec<SuperRootAtTimestampResponse>)>>,
         proof: Vec<u8>,
         fail: bool,
         cleared: StdMutex<Vec<Address>>,
+        pub(super) retried: parking_lot::Mutex<Vec<Address>>,
         cached: StdMutex<Option<Vec<u8>>>,
         generations: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait]
     impl ProofEngine for RecordingProofEngine {
+        async fn prove_balance(&self) -> anyhow::Result<Option<f64>> {
+            Ok(None)
+        }
+
         async fn prove(
             &self,
             _game_address: Address,
@@ -3823,6 +5309,15 @@ mod tests {
             *self.cached.lock().unwrap() = None;
             self.cleared.lock().unwrap().push(game_address);
         }
+
+        fn retry_terminal_requests(&self, game_address: Address) -> usize {
+            self.retried.lock().push(game_address);
+            0
+        }
+
+        fn request_counts(&self) -> crate::proving::ProofRequestCounts {
+            crate::proving::ProofRequestCounts::new()
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3841,7 +5336,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingActionExecutor {
-        calls: StdMutex<Vec<ActionCall>>,
+        calls: parking_lot::Mutex<Vec<ActionCall>>,
         create_failure: Option<CreateFailure>,
         prove_failures: StdMutex<usize>,
     }
@@ -3863,11 +5358,7 @@ mod tests {
                 }
                 None => {}
             }
-            self.calls.lock().unwrap().push(ActionCall::Create {
-                root_claim,
-                extra_data,
-                init_bond,
-            });
+            self.calls.lock().push(ActionCall::Create { root_claim, extra_data, init_bond });
             Ok(GameCreationReceipt {
                 game_address: Address::left_padding_from(&[0xc1]),
                 transaction_hash: B256::left_padding_from(&[0xc2]),
@@ -3875,7 +5366,7 @@ mod tests {
         }
 
         async fn prove_game(&self, game: Address, proof: Vec<u8>) -> anyhow::Result<B256> {
-            self.calls.lock().unwrap().push(ActionCall::Prove { game, proof });
+            self.calls.lock().push(ActionCall::Prove { game, proof });
             let mut failures = self.prove_failures.lock().unwrap();
             if *failures > 0 {
                 *failures -= 1;
@@ -3885,12 +5376,12 @@ mod tests {
         }
 
         async fn resolve_game(&self, game: Address) -> anyhow::Result<B256> {
-            self.calls.lock().unwrap().push(ActionCall::Resolve(game));
+            self.calls.lock().push(ActionCall::Resolve(game));
             Ok(B256::left_padding_from(&[0xd1]))
         }
 
         async fn claim_credit(&self, game: Address, recipient: Address) -> anyhow::Result<B256> {
-            self.calls.lock().unwrap().push(ActionCall::ClaimCredit { game, recipient });
+            self.calls.lock().push(ActionCall::ClaimCredit { game, recipient });
             Ok(B256::left_padding_from(&[0xf1]))
         }
     }
@@ -3908,20 +5399,35 @@ mod tests {
         anchor_game: Address,
         registered_args: ZKGameArgs,
         anchor_root: AnchorRoot,
+        anchor_snapshot: Option<(B256, Address, AnchorRoot)>,
         factory_game: FactoryGame,
         game_claim: GameClaim,
         game_identity: GameIdentity,
         game_validity: GameValidity,
+        game_l1_head_number: u64,
         lifecycle: GameLifecycle,
+        game_status: u8,
+        game_statuses: HashMap<Address, u8>,
+        game_status_barrier: StdMutex<Option<Arc<Barrier>>>,
         parent_status: u8,
         bond_state: BondState,
         claim_preflight: Option<(U256, WithdrawalState)>,
         init_bond: U256,
         game_by_uuid: Address,
+        /// Game the uuid lookup returns once the pool has been read, in place of `game_by_uuid`.
+        game_by_uuid_after_pool_read: Option<Address>,
         proof_inputs: ProofInputs,
         proof_standing: GameStanding,
-        proof_registry: Address,
         latest_l1_timestamp: u64,
+        signer_balance: U256,
+        lifecycles: HashMap<Address, GameLifecycle>,
+        failing_lifecycle_game: Option<Address>,
+        verifier_hash: B256,
+        verifier_targets: StdMutex<Vec<Address>>,
+        nonce_state: NonceState,
+        /// Creator returned by `game_creator`; `None` panics, so a test fails on an unexpected
+        /// read.
+        game_creator: Option<Address>,
     }
 
     impl Default for RecordingL1View {
@@ -3950,6 +5456,7 @@ mod tests {
                     root: B256::left_padding_from(&[1]),
                     sequence_number: U256::ZERO,
                 },
+                anchor_snapshot: None,
                 factory_game: FactoryGame { address: Address::ZERO, game_type: ZK_GAME_TYPE },
                 game_claim: GameClaim {
                     status: ProposalStatus::Unchallenged as u8,
@@ -3959,7 +5466,7 @@ mod tests {
                 game_identity: GameIdentity {
                     anchor_state_registry: Address::ZERO,
                     weth: Address::ZERO,
-                    creator: Address::ZERO,
+                    creator: TEST_SIGNER,
                     sequence_number: U256::ZERO,
                 },
                 game_validity: GameValidity {
@@ -3968,6 +5475,7 @@ mod tests {
                     status: GameStatus::InProgress,
                     absolute_prestate: B256::ZERO,
                 },
+                game_l1_head_number: 11,
                 lifecycle: GameLifecycle {
                     proposal_status: ProposalStatus::Unchallenged,
                     deadline: 2_000,
@@ -3975,9 +5483,14 @@ mod tests {
                     status: GameStatus::InProgress,
                     is_finalized: false,
                 },
+                game_status: GameStatus::InProgress as u8,
+                game_statuses: HashMap::new(),
+                game_status_barrier: StdMutex::new(None),
                 parent_status: GameStatus::DefenderWins as u8,
                 bond_state: BondState {
+                    bond_distribution_mode: BondDistributionMode::Normal,
                     credit: U256::from(1),
+                    refund_mode_credit: U256::ZERO,
                     withdrawal_amount: U256::ZERO,
                     withdrawal_timestamp: U256::ZERO,
                     delay: U256::ZERO,
@@ -3985,10 +5498,17 @@ mod tests {
                 claim_preflight: None,
                 init_bond: U256::ZERO,
                 game_by_uuid: Address::ZERO,
+                game_by_uuid_after_pool_read: None,
                 proof_inputs: ProofInputs::default(),
                 proof_standing: GameStanding { blacklisted: false, retired: false },
-                proof_registry: Address::ZERO,
                 latest_l1_timestamp: 1_000,
+                signer_balance: U256::ZERO,
+                lifecycles: Default::default(),
+                failing_lifecycle_game: None,
+                verifier_hash: expected_verifier_hash(),
+                verifier_targets: StdMutex::new(Vec::new()),
+                nonce_state: NonceState { pending: 0, latest: 0 },
+                game_creator: None,
             }
         }
     }
@@ -4020,6 +5540,12 @@ mod tests {
 
     #[async_trait]
     impl L1View for RecordingL1View {
+        async fn signer_balance(&self, _signer: Address) -> anyhow::Result<U256> {
+            self.record("signer_balance");
+            self.fail_if_configured("signer_balance")?;
+            Ok(self.signer_balance)
+        }
+
         async fn latest_head(&self) -> anyhow::Result<Option<L1BlockRef>> {
             self.record("latest_head");
             self.fail_if_configured("latest_head")?;
@@ -4034,7 +5560,13 @@ mod tests {
         async fn registered_game_args(&self, block: BlockId) -> anyhow::Result<ZKGameArgs> {
             self.record("registered_game_args");
             self.record_block("registered_game_args", block);
-            Ok(self.registered_args.clone())
+            let mut args = self.registered_args.clone();
+            if let Some((hash, registry, _)) = self.anchor_snapshot &&
+                block == BlockId::hash(hash)
+            {
+                args.anchor_state_registry = registry;
+            }
+            Ok(args)
         }
 
         async fn anchor_root(
@@ -4045,6 +5577,12 @@ mod tests {
             self.record("anchor_root");
             self.record_block("anchor_root", block);
             self.anchor_targets.lock().unwrap().push((registry, block));
+            if let Some((hash, snapshot_registry, anchor)) = self.anchor_snapshot &&
+                block == BlockId::hash(hash) &&
+                registry == snapshot_registry
+            {
+                return Ok(anchor);
+            }
             Ok(self.anchor_root)
         }
 
@@ -4060,6 +5598,12 @@ mod tests {
             self.record_block("registered_anchor_game", block);
             self.fail_if_configured("registered_anchor_game")?;
             Ok(self.anchor_game)
+        }
+
+        async fn game_type(&self, _game: Address, block: BlockId) -> anyhow::Result<u32> {
+            self.record("game_type");
+            self.record_block("game_type", block);
+            Ok(self.factory_game.game_type)
         }
 
         async fn factory_game(&self, _index: U256, block: BlockId) -> anyhow::Result<FactoryGame> {
@@ -4096,6 +5640,13 @@ mod tests {
             Ok(self.game_validity)
         }
 
+        async fn game_l1_head_number(&self, _game: Address, block: BlockId) -> anyhow::Result<u64> {
+            self.record("game_l1_head_number");
+            self.record_block("game_l1_head_number", block);
+            self.fail_if_configured("game_l1_head_number")?;
+            Ok(self.game_l1_head_number)
+        }
+
         async fn game_lifecycle(
             &self,
             game: Address,
@@ -4105,8 +5656,10 @@ mod tests {
             self.record("game_lifecycle");
             self.record_block("game_lifecycle", block);
             self.lifecycle_targets.lock().unwrap().push((game, registry, block));
-            self.fail_if_configured("game_lifecycle")?;
-            Ok(self.lifecycle)
+            if self.failing_lifecycle_game.is_none_or(|address| address == game) {
+                self.fail_if_configured("game_lifecycle")?;
+            }
+            Ok(self.lifecycles.get(&game).copied().unwrap_or(self.lifecycle))
         }
 
         async fn parent_game_status(
@@ -4137,8 +5690,16 @@ mod tests {
             Ok(self.init_bond)
         }
 
-        async fn game_status(&self, _game: Address) -> anyhow::Result<u8> {
-            panic!("unexpected L1 call: game_status")
+        async fn game_status(&self, game: Address, block: BlockId) -> anyhow::Result<u8> {
+            self.record("game_status");
+            self.record_block("game_status", block);
+            let barrier = self.game_status_barrier.lock().unwrap().take();
+            if let Some(barrier) = barrier {
+                // Rendezvous on entry, then wait for the test to release the response.
+                barrier.wait().await;
+                barrier.wait().await;
+            }
+            Ok(self.game_statuses.get(&game).copied().unwrap_or(self.game_status))
         }
 
         async fn claim_preflight(
@@ -4150,7 +5711,12 @@ mod tests {
             self.record("claim_preflight");
             let (credit, withdrawal) =
                 self.claim_preflight.expect("unexpected L1 call: claim_preflight");
-            ClaimPreflight { credit: Ok(credit), withdrawal: Ok(withdrawal) }
+            ClaimPreflight {
+                bond_distribution_mode: Ok(BondDistributionMode::Normal),
+                credit: Ok(credit),
+                refund_mode_credit: Ok(U256::ZERO),
+                withdrawal: Ok(withdrawal),
+            }
         }
 
         async fn weth_delay(&self, _weth: Address) -> anyhow::Result<U256> {
@@ -4163,15 +5729,20 @@ mod tests {
             _extra_data: Vec<u8>,
         ) -> anyhow::Result<Address> {
             self.record("game_by_uuid");
-            Ok(self.game_by_uuid)
+            let landed =
+                self.game_by_uuid_after_pool_read.filter(|_| self.calls().contains(&"nonce_state"));
+            Ok(landed.unwrap_or(self.game_by_uuid))
         }
 
         async fn game_creator(&self, _game: Address) -> anyhow::Result<Address> {
-            panic!("unexpected L1 call: game_creator")
+            self.record("game_creator");
+            Ok(self.game_creator.expect("unexpected L1 call: game_creator"))
         }
 
         async fn nonce_state(&self, _proposer: Address) -> anyhow::Result<NonceState> {
-            panic!("unexpected L1 call: nonce_state")
+            self.record("nonce_state");
+            self.fail_if_configured("nonce_state")?;
+            Ok(self.nonce_state)
         }
 
         async fn respected_game_type(&self, _block: BlockId) -> anyhow::Result<u32> {
@@ -4183,23 +5754,25 @@ mod tests {
             _game: Address,
             _registry: Address,
         ) -> anyhow::Result<GameStanding> {
-            panic!("unexpected L1 call: parent_standing")
+            self.record("parent_standing");
+            Ok(self.proof_standing)
         }
 
         async fn game_standing(
             &self,
             _game: Address,
             _registry: Address,
+            block: BlockId,
         ) -> anyhow::Result<GameStanding> {
             self.record("game_standing");
-            Ok(GameStanding {
-                blacklisted: self.proof_standing.blacklisted,
-                retired: self.proof_standing.retired,
-            })
+            self.record_block("game_standing", block);
+            self.fail_if_configured("game_standing")?;
+            Ok(self.proof_standing)
         }
 
         async fn proof_status(&self, _game: Address) -> anyhow::Result<u8> {
-            panic!("unexpected L1 call: proof_status")
+            self.fail_if_configured("proof_status")?;
+            Ok(self.game_claim.status)
         }
 
         async fn proof_inputs(&self, _game: Address) -> anyhow::Result<ProofInputs> {
@@ -4207,14 +5780,16 @@ mod tests {
             Ok(self.proof_inputs)
         }
 
-        async fn anchor_state_registry(&self, _game: Address) -> anyhow::Result<Address> {
-            self.record("anchor_state_registry");
-            Ok(self.proof_registry)
-        }
-
         async fn latest_l1_timestamp(&self) -> anyhow::Result<u64> {
             self.record("latest_l1_timestamp");
             Ok(self.latest_l1_timestamp)
+        }
+
+        async fn verifier_hash(&self, adapter: Address) -> anyhow::Result<B256> {
+            self.record("verifier_hash");
+            self.verifier_targets.lock().unwrap().push(adapter);
+            self.fail_if_configured("verifier_hash")?;
+            Ok(self.verifier_hash)
         }
     }
 
@@ -4248,6 +5823,27 @@ mod tests {
         }
     }
 
+    fn canonical_super_root_at_timestamp(timestamp: u64) -> SuperRootAtTimestamp {
+        use kona_sp1_super_range_executor::{ChainId, ChainIdAndOutput, proof_from_super_v1};
+
+        let mut canonical = super_root_at_timestamp(timestamp, B256::ZERO, 12, 11);
+        let data = canonical.response.data.as_mut().unwrap();
+        data.super_v1.chains = vec![ChainIdAndOutput {
+            chain_id: ChainId(U256::from(10)),
+            output: B256::repeat_byte(0xab),
+        }];
+        data.super_root = B256::from(
+            *kona_sp1_client_utils::super_root::hash_super_root_proof(
+                &proof_from_super_v1(&data.super_v1).unwrap(),
+            )
+            .unwrap(),
+        );
+        canonical.root =
+            crate::superroot::SuperrootClient::super_root_at(&canonical.response, timestamp)
+                .unwrap();
+        canonical
+    }
+
     fn absent_super_root_at_timestamp(local_safe: u64) -> SuperRootAtTimestamp {
         SuperRootAtTimestamp {
             response: SuperRootAtTimestampResponse {
@@ -4263,6 +5859,18 @@ mod tests {
         }
     }
 
+    /// The unit-test proposer signs with this fixed key, so test games default to an owned
+    /// creator.
+    const TEST_SIGNER_KEY: B256 =
+        b256!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
+    const TEST_SIGNER: Address = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+
+    fn test_signer() -> SignerLock {
+        SignerLock::new(Signer::LocalSigner(
+            PrivateKeySigner::from_bytes(&TEST_SIGNER_KEY).unwrap(),
+        ))
+    }
+
     fn game_with(index: u64, parent_index: u32, l2_sequence_number: u64) -> Game {
         Game {
             index: U256::from(index),
@@ -4275,17 +5883,20 @@ mod tests {
             should_attempt_to_resolve: false,
             should_attempt_to_claim_bond: false,
             absolute_prestate: B256::ZERO,
-            creator: Address::ZERO,
+            creator: TEST_SIGNER,
             weth: Address::ZERO,
             anchor_state_registry: Address::ZERO,
+            disallowed: false,
         }
     }
 
     fn write_test_prestate_artifacts(name: &str, prestate: B256) -> std::path::PathBuf {
         let dir = std::env::temp_dir()
-            .join(format!("kona-sp1-proposer-sync-test-{}-{name}", std::process::id()));
+            .join(format!("op-zk-proposer-sync-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for suffix in [".agg.bin.gz", ".range.bin.gz"] {
+        for suffix in
+            [AGGREGATION_ARTIFACT_SUFFIX, RANGE_ARTIFACT_SUFFIX, LOG_COMMITMENT_ARTIFACT_SUFFIX]
+        {
             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
             std::io::Write::write_all(&mut gz, b"elf").unwrap();
             std::fs::write(dir.join(format!("{prestate}{suffix}")), gz.finish().unwrap()).unwrap();
@@ -4300,20 +5911,24 @@ mod tests {
             factory_address: Address::ZERO,
             prestates_url: "file:///nonexistent".parse().unwrap(),
             proposal_interval_seconds: 3600,
+            max_proposal_span_intervals: std::num::NonZeroU64::MIN,
             proposal_safety: ProposalSafety::Finalized,
             fetch_interval: 30,
             metrics_listen: MetricsListen::Disabled,
             sync_l1_confirmations: 0,
+            max_game_deadline_lag: MAX_GAME_DEADLINE_LAG,
             tx_confirmation_timeout: 60,
             max_fee_per_gas: None,
             max_priority_fee_per_gas: None,
             proof_provider: ProofProviderKind::Mock,
             l1_beacon_rpc: "http://127.0.0.1:1".parse().unwrap(),
-            l2_rpcs: vec!["http://127.0.0.1:1".parse().unwrap()],
+            l2_rpcs: Vec::new(),
             rollup_config_paths: None,
             l1_config_path: None,
             dependency_set_path: None,
             range_split_count: RangeSplitCount::one(),
+            max_stdin_bytes: Default::default(),
+            testing_max_range_chains: None,
             max_concurrent_range_proofs: std::num::NonZeroUsize::MIN,
             max_concurrent_defense_tasks: std::num::NonZeroU64::new(8).unwrap(),
             fast_finality_mode: false,
@@ -4328,9 +5943,16 @@ mod tests {
                 range_gas_limit: 1,
                 agg_cycle_limit: 1,
                 agg_gas_limit: 1,
+                log_proof_strategy: sp1_sdk::network::FulfillmentStrategy::Reserved,
+                log_cycle_limit: 1,
+                log_gas_limit: 1,
                 max_price_per_pgu: Some(std::num::NonZeroU64::MIN),
                 min_auction_period: 1,
             },
+            local_cuda: Default::default(),
+            log_path: crate::config::LogPath::Table,
+            data_dir: None,
+            owned_creators: Vec::new(),
         }
     }
 
@@ -4352,11 +5974,21 @@ mod tests {
         test_proposer_with_config_and_provider(test_config(), provider).await
     }
 
+    /// An armed creation guard on `address` at `sequence_number`, with placeholder uuid inputs.
+    fn guard_at(address: Address, sequence_number: u64) -> Option<CreationGuard> {
+        Some(CreationGuard {
+            address,
+            sequence_number,
+            root_claim: B256::ZERO,
+            extra_data: Vec::new(),
+        })
+    }
+
     async fn test_proposer_with_config_and_provider(
         config: ProposerConfig,
         provider: crate::L1Provider,
     ) -> Proposer {
-        let signer = SignerLock::new(Signer::LocalSigner(PrivateKeySigner::random()));
+        let signer = test_signer();
         let factory = DisputeGameFactory::new(Address::ZERO, provider.clone());
         let l1_view =
             ProductionL1View::new(provider.clone(), factory.clone(), config.l1_rpc.clone());
@@ -4384,6 +6016,247 @@ mod tests {
         let task_id = TaskId::allocate(&proposer.next_task_id);
         let handle = tokio::spawn(async { Ok(TaskSuccess::Completed) });
         proposer.tasks.lock().await.insert(task_id, (handle, operation));
+    }
+
+    mod alert_metrics {
+        use super::*;
+        use kona_sp1_host_utils::metrics::MetricsGauge;
+        use metrics_exporter_prometheus::PrometheusBuilder;
+        use std::num::NonZeroU64;
+
+        async fn ready_proposer() -> Proposer {
+            let mut proposer = test_proposer().await;
+            proposer.l1_view = Arc::new(RecordingL1View::default());
+            proposer.proof_engine = Arc::new(RecordingProofEngine::default());
+            proposer.superroot_source = Arc::new(UnavailableSuperRootSource);
+            *proposer.last_successful_sync.write().await =
+                RecordingL1View::default().latest_head.map(|pinned_l1| LastSuccessfulSync {
+                    pinned_l1,
+                    ancestry_decision: AncestryDecision::Allowed,
+                });
+            proposer.prestates.insert_for_tests(B256::ZERO, PrestatePrograms::stub(1)).await;
+            proposer
+        }
+
+        #[tokio::test]
+        async fn blocked_ancestry_reports_defense_deadline_unavailable() {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let proposer = ready_proposer().await;
+            proposer.last_successful_sync.write().await.as_mut().unwrap().ancestry_decision =
+                AncestryDecision::Blocked;
+            ProposerGauge::DefenseDeadlineRemainingSeconds.set(12.0);
+
+            proposer.cycle().await.unwrap();
+
+            assert!(
+                recorder
+                    .handle()
+                    .render()
+                    .contains("op_zk_proposer_defense_deadline_remaining_seconds NaN")
+            );
+        }
+
+        #[tokio::test]
+        async fn deadline_counter_tracks_windows_once_with_strict_expiry() {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let mut proposer = ready_proposer().await;
+            proposer.config.fast_finality_mode = true;
+            let game = Game { creator: proposer.proposer_address, ..game_with(1, u32::MAX, 100) };
+            assert!(
+                !proposer
+                    .record_game_deadline(&game, true, ProposalStatus::Unchallenged, 100, 100)
+                    .await
+            );
+            assert!(
+                proposer
+                    .record_game_deadline(&game, true, ProposalStatus::Unchallenged, 100, 101)
+                    .await
+            );
+            assert!(
+                !proposer
+                    .record_game_deadline(&game, true, ProposalStatus::Unchallenged, 100, 102)
+                    .await
+            );
+            assert!(
+                proposer
+                    .record_game_deadline(&game, true, ProposalStatus::Challenged, 100, 102)
+                    .await
+            );
+            assert!(
+                !proposer
+                    .record_game_deadline(&game, true, ProposalStatus::Challenged, 100, 103)
+                    .await
+            );
+            assert!(
+                proposer
+                    .record_game_deadline(&game, true, ProposalStatus::Challenged, 110, 111)
+                    .await
+            );
+            let scrape = recorder.handle().render();
+            assert!(
+                scrape.contains("op_zk_proposer_deadline_passed_total{window=\"fast_finality\"} 1")
+            );
+            assert!(scrape.contains("op_zk_proposer_deadline_passed_total{window=\"defense\"} 2"));
+        }
+
+        #[tokio::test]
+        async fn sync_reports_queued_and_active_deadlines_without_metric_rpc_polling() {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let mut proposer = ready_proposer().await;
+            proposer.config.max_concurrent_defense_tasks = NonZeroU64::new(1).unwrap();
+            let active = game_with(1, u32::MAX, 100);
+            let queued = game_with(2, u32::MAX, 200);
+            let lifecycle = GameLifecycle {
+                proposal_status: ProposalStatus::Challenged,
+                deadline: 1_010,
+                ..RecordingL1View::default().lifecycle
+            };
+            let view = Arc::new(RecordingL1View {
+                latest_game_index: Some(queued.index),
+                lifecycle,
+                lifecycles: HashMap::from([(
+                    queued.address,
+                    GameLifecycle { deadline: 995, ..lifecycle },
+                )]),
+                ..Default::default()
+            });
+            proposer.l1_view = view.clone();
+            {
+                let mut state = proposer.state.write().await;
+                state.cursor = Cursor::from(queued.index);
+                state.games =
+                    HashMap::from([(active.index, active.clone()), (queued.index, queued)]);
+            }
+            insert_task(
+                &proposer,
+                OperationSummary::ProveGame {
+                    factory_index: active.index,
+                    address: active.address,
+                    purpose: ProvingPurpose::FastFinality,
+                },
+            )
+            .await;
+            for _ in 0..2 {
+                proposer.sync_games(BlockId::number(1), 1_000).await.unwrap();
+            }
+            let calls_before = view.calls().len();
+            proposer.fetch_proposer_metrics().await;
+            let mut metric_calls = view.calls()[calls_before..].to_vec();
+            metric_calls.sort_unstable();
+            assert_eq!(metric_calls, ["nonce_state", "signer_balance"]);
+            let scrape = recorder.handle().render();
+            assert!(scrape.contains("op_zk_proposer_defense_deadline_remaining_seconds -5"));
+            assert!(scrape.contains("op_zk_proposer_deadline_passed_total{window=\"defense\"} 1"));
+            assert!(!scrape.contains("window=\"fast_finality\""));
+        }
+
+        #[tokio::test]
+        async fn failed_sync_keeps_deadlines_unknown_without_blocking_balances() {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let mut proposer = ready_proposer().await;
+            let game = game_with(1, u32::MAX, 100);
+            let other = game_with(2, u32::MAX, 200);
+            {
+                let mut state = proposer.state.write().await;
+                state.cursor = Cursor::from(other.index);
+                state.games.insert(game.index, game);
+                state.games.insert(other.index, other.clone());
+            }
+            for (failure, now, expected, misses) in [
+                (None, 1_000, "100", 0),
+                (Some("game_lifecycle"), 1_101, "NaN", 1),
+                (Some("game_standing"), 1_101, "NaN", 1),
+                (None, 1_101, "-1", 2),
+            ] {
+                proposer.l1_view = Arc::new(RecordingL1View {
+                    latest_game_index: Some(other.index),
+                    fail_on: failure,
+                    failing_lifecycle_game: Some(other.address),
+                    signer_balance: U256::from(1_250_000_000_000_000_000u64),
+                    lifecycle: GameLifecycle {
+                        proposal_status: ProposalStatus::Challenged,
+                        deadline: 1_100,
+                        ..RecordingL1View::default().lifecycle
+                    },
+                    ..Default::default()
+                });
+                proposer.sync_games(BlockId::number(1), now).await.unwrap();
+                proposer.fetch_proposer_metrics().await;
+                let scrape = recorder.handle().render();
+                assert!(scrape.contains(&format!(
+                    "op_zk_proposer_defense_deadline_remaining_seconds {expected}"
+                )));
+                assert!(scrape.contains("op_zk_proposer_signer_balance_eth 1.25"));
+                if misses > 0 {
+                    assert!(scrape.contains(&format!(
+                        "op_zk_proposer_deadline_passed_total{{window=\"defense\"}} {misses}"
+                    )));
+                }
+            }
+            proposer.l1_view =
+                Arc::new(RecordingL1View { fail_on: Some("latest_head"), ..Default::default() });
+            assert!(proposer.cycle().await.is_err());
+            assert!(
+                recorder
+                    .handle()
+                    .render()
+                    .contains("op_zk_proposer_defense_deadline_remaining_seconds NaN")
+            );
+            proposer.l1_view = Arc::new(RecordingL1View::default());
+            proposer.sync_games(BlockId::number(1), 1_000).await.unwrap();
+            let remaining = recorder
+                .handle()
+                .render()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("op_zk_proposer_defense_deadline_remaining_seconds ")
+                        .map(|value| value.parse::<f64>().unwrap())
+                })
+                .unwrap();
+            assert_eq!(remaining, f64::INFINITY);
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_retry_skips_active_games() {
+        let mut proposer = test_proposer().await;
+        let engine = Arc::new(RecordingProofEngine::default());
+        proposer.proof_engine = engine.clone();
+        let defense = game_with(1, u32::MAX, 100);
+        let fast_finality = game_with(2, u32::MAX, 100);
+        let settled = game_with(3, u32::MAX, 100);
+        for (game, purpose) in
+            [(&defense, ProvingPurpose::Defense), (&fast_finality, ProvingPurpose::FastFinality)]
+        {
+            insert_task(
+                &proposer,
+                OperationSummary::ProveGame {
+                    factory_index: game.index,
+                    address: game.address,
+                    purpose,
+                },
+            )
+            .await;
+        }
+        for game in [&defense, &fast_finality, &settled] {
+            proposer.state.write().await.games.insert(game.index, game.clone());
+        }
+
+        proposer.retry_terminal_proofs().await;
+        assert_eq!(*engine.retried.lock(), vec![settled.address]);
+
+        let tasks = proposer.tasks.lock().await.keys().copied().collect::<Vec<_>>();
+        proposer.finalize_tasks(&tasks, None).await.unwrap();
+        engine.retried.lock().clear();
+        proposer.retry_terminal_proofs().await;
+        assert_eq!(
+            engine.retried.lock().iter().copied().collect::<HashSet<_>>(),
+            HashSet::from([defense.address, fast_finality.address, settled.address]),
+        );
     }
 
     #[test]
@@ -4471,18 +6344,70 @@ mod tests {
                 ..Default::default()
             });
             proposer.l1_view = view.clone();
-            *proposer.last_successful_pinned_l1.write().await =
-                Some(L1BlockRef { hash: B256::ZERO, number: previous_pin, timestamp: 1_000 });
+            let previous_sync = LastSuccessfulSync {
+                pinned_l1: L1BlockRef { hash: B256::ZERO, number: previous_pin, timestamp: 1_000 },
+                ancestry_decision: AncestryDecision::Allowed,
+            };
+            *proposer.last_successful_sync.write().await = Some(previous_sync);
             match expected {
-                Some(expected) => assert_eq!(proposer.sync_state().await.unwrap(), expected),
+                Some(expected) => {
+                    assert_eq!(proposer.sync_state().await.unwrap().disposition, expected)
+                }
                 None => assert!(proposer.sync_state().await.is_err()),
             }
-            assert_eq!(
-                *proposer.last_successful_pinned_l1.read().await,
-                Some(L1BlockRef { hash: B256::ZERO, number: previous_pin, timestamp: 1_000 })
-            );
+            assert_eq!(*proposer.last_successful_sync.read().await, Some(previous_sync));
             assert_eq!(view.calls(), expected_calls);
         }
+    }
+
+    #[tokio::test]
+    async fn sync_skip_paths_preserve_blocked_ancestry_work() {
+        let cases = [
+            (5, 5, 0, SyncDisposition::UnchangedConfirmedHead),
+            (4, 5, 0, SyncDisposition::ConfirmedHeadRegressed { observed_number: 4 }),
+            (10, 3, 2, SyncDisposition::ConfirmedBlockUnavailable),
+        ];
+
+        for (head, previous_pin, confirmations, expected_disposition) in cases {
+            let mut config = test_config();
+            config.sync_l1_confirmations = confirmations;
+            let mut proposer = test_proposer_with(config).await;
+            proposer.l1_view = Arc::new(RecordingL1View {
+                latest_head: Some(L1BlockRef { hash: B256::ZERO, number: head, timestamp: 1_000 }),
+                ..Default::default()
+            });
+            *proposer.last_successful_sync.write().await = Some(LastSuccessfulSync {
+                pinned_l1: L1BlockRef { hash: B256::ZERO, number: previous_pin, timestamp: 900 },
+                ancestry_decision: AncestryDecision::Blocked,
+            });
+            proposer.proof_retry_requested.store(true, AtomicOrdering::Relaxed);
+
+            let result = proposer.cycle().await.unwrap();
+
+            assert_eq!(result.snapshot.sync_disposition, expected_disposition);
+            assert!(proposer.proof_retry_requested.load(AtomicOrdering::Relaxed));
+            assert!(!result.scheduled.iter().any(|scheduled| matches!(
+                scheduled.operation,
+                OperationSummary::ProposeGame { .. } | OperationSummary::ProveGame { .. }
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_confirmed_block_without_prior_sync_blocks_ancestry_work() {
+        let mut config = test_config();
+        config.sync_l1_confirmations = 2;
+        let mut proposer = test_proposer_with(config).await;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            latest_head: Some(L1BlockRef { hash: B256::ZERO, number: 10, timestamp: 1_000 }),
+            block_ref: None,
+            ..Default::default()
+        });
+
+        let outcome = proposer.sync_state().await.unwrap();
+
+        assert_eq!(outcome.disposition, SyncDisposition::ConfirmedBlockUnavailable);
+        assert_eq!(outcome.ancestry_decision, AncestryDecision::Blocked);
     }
 
     #[tokio::test]
@@ -4493,8 +6418,11 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(proposer.sync_state().await.unwrap(), SyncDisposition::Advanced);
-        assert_eq!(proposer.sync_state().await.unwrap(), SyncDisposition::UnchangedConfirmedHead);
+        assert_eq!(proposer.sync_state().await.unwrap().disposition, SyncDisposition::Advanced);
+        assert_eq!(
+            proposer.sync_state().await.unwrap().disposition,
+            SyncDisposition::UnchangedConfirmedHead
+        );
     }
 
     #[tokio::test]
@@ -4506,19 +6434,42 @@ mod tests {
         });
         let mut proposer = test_proposer().await;
         proposer.l1_view = view.clone();
-        *proposer.last_successful_pinned_l1.write().await =
-            Some(L1BlockRef { hash: B256::ZERO, number: 3, timestamp: 900 });
+        let previous_sync = LastSuccessfulSync {
+            pinned_l1: L1BlockRef { hash: B256::ZERO, number: 3, timestamp: 900 },
+            ancestry_decision: AncestryDecision::Allowed,
+        };
+        *proposer.last_successful_sync.write().await = Some(previous_sync);
         let cursor = Cursor::from(U256::from(7));
         proposer.state.write().await.cursor = cursor.clone();
 
         assert!(proposer.sync_state().await.is_err());
-        assert_eq!(
-            *proposer.last_successful_pinned_l1.read().await,
-            Some(L1BlockRef { hash: B256::ZERO, number: 3, timestamp: 900 })
-        );
+        assert_eq!(*proposer.last_successful_sync.read().await, Some(previous_sync));
         assert_eq!(proposer.state.read().await.cursor, cursor);
         assert_eq!(view.calls(), vec!["latest_head", "latest_game_index"]);
     }
+
+    #[tokio::test]
+    async fn blocked_ancestry_still_reconciles_an_in_flight_creation() {
+        let proposer = test_proposer().await;
+        *proposer.in_flight_creation.lock().await = Some(InFlightCreation {
+            root_claim: B256::left_padding_from(&[0x11]),
+            extra_data: vec![0x22],
+            sequence_number: 7_200,
+            parent_game_index: 4,
+        });
+
+        let planned = proposer.determine_pending_operations(AncestryDecision::Blocked).await;
+
+        assert!(planned.iter().any(|operation| matches!(
+            operation,
+            OperationSummary::ReconcileCreation { sequence_number: 7_200, parent_game_index: 4 }
+        )));
+        assert!(!planned.iter().any(|operation| matches!(
+            operation,
+            OperationSummary::ProposeGame { .. } | OperationSummary::ProveGame { .. }
+        )));
+    }
+
     #[tokio::test]
     async fn sync_factory_history_resets() {
         for (latest_game_index, cursor, expected_cursor) in [
@@ -4548,7 +6499,7 @@ mod tests {
                 state.games.insert(cached.index, cached);
                 state.invalid_games.insert(U256::from(3));
             }
-            proposer.pending_games.write().await.insert(
+            proposer.state.write().await.pending_games.insert(
                 U256::from(9),
                 CompactGameSummary {
                     factory_index: U256::from(9),
@@ -4557,6 +6508,7 @@ mod tests {
                     sequence_number: 0,
                 },
             );
+            *proposer.creation_guard.lock().await = guard_at(cached_address, 123);
 
             proposer.sync_games(BlockId::number(1), 1_000).await.unwrap();
 
@@ -4566,8 +6518,10 @@ mod tests {
             assert_eq!(state.canonical_head_sequence_number, Some(123));
             assert_eq!(state.cursor, expected_cursor);
             assert!(state.games.is_empty());
+            assert!(state.pending_games.is_empty());
             assert!(state.invalid_games.is_empty());
-            assert!(proposer.pending_games.read().await.is_empty());
+            drop(state);
+            assert!(proposer.creation_guard.lock().await.is_none());
             assert_eq!(*proof_engine.cleared.lock().unwrap(), vec![cached_address]);
         }
     }
@@ -4582,15 +6536,15 @@ mod tests {
         });
         let mut proposer = test_proposer().await;
         proposer.l1_view = anchor_failure.clone();
-        *proposer.last_successful_pinned_l1.write().await =
-            Some(L1BlockRef { hash: B256::ZERO, number: 3, timestamp: 900 });
+        let previous_sync = LastSuccessfulSync {
+            pinned_l1: L1BlockRef { hash: B256::ZERO, number: 3, timestamp: 900 },
+            ancestry_decision: AncestryDecision::Allowed,
+        };
+        *proposer.last_successful_sync.write().await = Some(previous_sync);
         let cursor = Cursor::from(U256::ZERO);
         proposer.state.write().await.cursor = cursor.clone();
         assert!(proposer.sync_state().await.is_err());
-        assert_eq!(
-            *proposer.last_successful_pinned_l1.read().await,
-            Some(L1BlockRef { hash: B256::ZERO, number: 3, timestamp: 900 })
-        );
+        assert_eq!(*proposer.last_successful_sync.read().await, Some(previous_sync));
         assert_eq!(proposer.state.read().await.cursor, cursor);
         assert_eq!(
             anchor_failure.calls(),
@@ -4605,13 +6559,13 @@ mod tests {
         });
         let mut proposer = test_proposer().await;
         proposer.l1_view = discovery_failure.clone();
-        *proposer.last_successful_pinned_l1.write().await =
-            Some(L1BlockRef { hash: B256::ZERO, number: 3, timestamp: 900 });
+        let previous_sync = LastSuccessfulSync {
+            pinned_l1: L1BlockRef { hash: B256::ZERO, number: 3, timestamp: 900 },
+            ancestry_decision: AncestryDecision::Allowed,
+        };
+        *proposer.last_successful_sync.write().await = Some(previous_sync);
         assert!(proposer.sync_state().await.is_err());
-        assert_eq!(
-            *proposer.last_successful_pinned_l1.read().await,
-            Some(L1BlockRef { hash: B256::ZERO, number: 3, timestamp: 900 })
-        );
+        assert_eq!(*proposer.last_successful_sync.read().await, Some(previous_sync));
         assert_eq!(proposer.state.read().await.cursor, Cursor::none());
         assert_eq!(
             discovery_failure.calls(),
@@ -4643,7 +6597,7 @@ mod tests {
         assert_eq!(cached, game);
         assert_eq!(
             lifecycle_failure.calls(),
-            vec!["latest_game_index", "registered_anchor_game", "game_lifecycle"]
+            vec!["latest_game_index", "registered_anchor_game", "game_lifecycle", "game_standing",]
         );
 
         let pending_failure = Arc::new(RecordingL1View {
@@ -4654,7 +6608,7 @@ mod tests {
         let mut proposer = test_proposer().await;
         proposer.l1_view = pending_failure.clone();
         proposer.state.write().await.cursor = Cursor::from(U256::ZERO);
-        proposer.pending_games.write().await.insert(
+        proposer.state.write().await.pending_games.insert(
             U256::ZERO,
             CompactGameSummary {
                 factory_index: U256::ZERO,
@@ -4664,7 +6618,7 @@ mod tests {
             },
         );
         proposer.sync_games(BlockId::number(1), 1_000).await.unwrap();
-        assert!(proposer.pending_games.read().await.contains_key(&U256::ZERO));
+        assert!(proposer.state.read().await.pending_games.contains_key(&U256::ZERO));
         assert_eq!(
             pending_failure.calls(),
             vec!["latest_game_index", "registered_anchor_game", "factory_game"]
@@ -4672,12 +6626,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_refresh_only_reads_the_active_status_branch() {
+    async fn lifecycle_refresh_reads_the_active_status_branch_and_standing() {
         for (status, parent_index, expected_branch) in [
             (GameStatus::InProgress, 0, Some("parent_game_status")),
             (GameStatus::InProgress, u32::MAX, None),
             (GameStatus::DefenderWins, 0, Some("bond_state")),
-            (GameStatus::ChallengerWins, 0, None),
+            (GameStatus::ChallengerWins, 0, Some("bond_state")),
         ] {
             let prestate = B256::left_padding_from(&[0x77]);
             let game = Game {
@@ -4689,7 +6643,7 @@ mod tests {
             };
             let view = Arc::new(RecordingL1View {
                 latest_game_index: Some(U256::ZERO),
-                anchor_game: game.address,
+                anchor_game: Address::ZERO,
                 lifecycle: GameLifecycle {
                     proposal_status: ProposalStatus::Unchallenged,
                     deadline: 2_000,
@@ -4705,16 +6659,9 @@ mod tests {
             let expected_bond_target =
                 (game.address, game.weth, proposer.proposer_address, BlockId::number(1));
             proposer.l1_view = view.clone();
-            proposer
-                .prestates
-                .insert_for_tests(
-                    prestate,
-                    PrestatePrograms { aggregation_elf: vec![1], range_elf: vec![1] },
-                )
-                .await;
+            proposer.prestates.insert_for_tests(prestate, PrestatePrograms::stub(1)).await;
             if status == GameStatus::ChallengerWins {
-                proposer.last_created_game_l2_sequence_number.store(100, AtomicOrdering::Relaxed);
-                *proposer.last_created_game_address.lock().await = game.address;
+                *proposer.creation_guard.lock().await = guard_at(game.address, 100);
             }
             {
                 let mut state = proposer.state.write().await;
@@ -4729,6 +6676,7 @@ mod tests {
             if let Some(branch) = expected_branch {
                 expected.push(branch);
             }
+            expected.push("game_standing");
             assert_eq!(
                 view.block_calls(),
                 expected.iter().map(|call| (*call, BlockId::number(1))).collect::<Vec<_>>(),
@@ -4739,27 +6687,21 @@ mod tests {
                 vec![expected_lifecycle_target],
                 "status {status:?}, parent {parent_index}"
             );
-            if status == GameStatus::DefenderWins {
+            if status != GameStatus::InProgress {
                 assert_eq!(*view.bond_targets.lock().unwrap(), vec![expected_bond_target]);
             }
 
             let state = proposer.state.read().await;
             if status == GameStatus::ChallengerWins {
-                assert!(!state.games.contains_key(&U256::ZERO));
                 assert!(state.invalid_games.contains(&U256::ZERO));
-                assert_eq!(
-                    proposer.last_created_game_l2_sequence_number.load(AtomicOrdering::Relaxed),
-                    0
-                );
-                assert_eq!(*proposer.last_created_game_address.lock().await, Address::ZERO);
-            } else {
-                let cached = state.games.get(&U256::ZERO).unwrap();
-                assert_eq!(cached.status, status);
-                assert_eq!(cached.proposal_status, ProposalStatus::Unchallenged);
-                assert_eq!(cached.deadline, 2_000);
-                assert!(!cached.should_attempt_to_resolve);
-                assert!(!cached.should_attempt_to_claim_bond);
+                assert!(proposer.creation_guard.lock().await.is_none());
             }
+            let cached = state.games.get(&U256::ZERO).unwrap();
+            assert_eq!(cached.status, status);
+            assert_eq!(cached.proposal_status, ProposalStatus::Unchallenged);
+            assert_eq!(cached.deadline, 2_000);
+            assert!(!cached.should_attempt_to_resolve);
+            assert!(!cached.should_attempt_to_claim_bond);
         }
     }
 
@@ -4824,20 +6766,16 @@ mod tests {
                 is_finalized: true,
             },
             bond_state: BondState {
+                bond_distribution_mode: BondDistributionMode::Normal,
                 credit: U256::ZERO,
+                refund_mode_credit: U256::ZERO,
                 withdrawal_amount: U256::ZERO,
                 withdrawal_timestamp: U256::ZERO,
                 delay: U256::ZERO,
             },
             ..Default::default()
         });
-        proposer
-            .prestates
-            .insert_for_tests(
-                prestate,
-                PrestatePrograms { aggregation_elf: vec![1], range_elf: vec![1] },
-            )
-            .await;
+        proposer.prestates.insert_for_tests(prestate, PrestatePrograms::stub(1)).await;
         {
             let mut state = proposer.state.write().await;
             state.cursor = Cursor::from(U256::ZERO);
@@ -4855,35 +6793,125 @@ mod tests {
         assert_eq!(cached.deadline, 321);
         assert!(!cached.should_attempt_to_resolve);
         assert!(!cached.should_attempt_to_claim_bond);
-        assert!(!state.games.contains_key(&U256::ONE));
+        assert!(state.games.contains_key(&U256::ONE));
         let cleared = proof_engine.cleared.lock().unwrap().iter().copied().collect::<HashSet<_>>();
         assert_eq!(cleared, HashSet::from([retained_address, completed_address]));
     }
 
     #[tokio::test]
-    async fn removing_subtree_clears_its_proof_progress() {
+    async fn challenger_wins_tombstones_cached_subtree_without_evicting_it() {
         let root = game_with(7, u32::MAX, 100);
         let child = game_with(8, 7, 101);
         let sibling = game_with(9, u32::MAX, 102);
-        let removed_addresses = HashSet::from([root.address, child.address]);
-        let sibling_index = sibling.index;
+        let blocked_addresses = HashSet::from([root.address, child.address]);
         let mut proposer = test_proposer().await;
         let proof_engine = Arc::new(RecordingProofEngine::default());
         proposer.proof_engine = proof_engine.clone();
         {
             let mut state = proposer.state.write().await;
-            state.games.insert(root.index, root);
-            state.games.insert(child.index, child);
-            state.games.insert(sibling.index, sibling);
+            state.games.insert(root.index, root.clone());
+            state.games.insert(child.index, child.clone());
+            state.games.insert(sibling.index, sibling.clone());
         }
 
-        proposer.apply_game_sync_actions(vec![GameSyncAction::RemoveSubtree(U256::from(7))]).await;
+        proposer
+            .apply_game_sync_actions(
+                Vec::new(),
+                vec![GameSyncAction::Update {
+                    index: root.index,
+                    lifecycle: GameLifecycle {
+                        proposal_status: ProposalStatus::Resolved,
+                        deadline: 0,
+                        parent_index: u32::MAX,
+                        status: GameStatus::ChallengerWins,
+                        is_finalized: false,
+                    },
+                    should_attempt_to_resolve: false,
+                    should_attempt_to_claim_bond: false,
+                    retention: None,
+                }],
+            )
+            .await;
 
         let state = proposer.state.read().await;
-        assert_eq!(state.games.len(), 1);
-        assert!(state.games.contains_key(&sibling_index));
+        assert_eq!(state.games.len(), 3);
+        assert_eq!(state.invalid_games, HashSet::from([root.index, child.index]));
+        assert!(!state.ancestry_eligible(&child));
+        assert!(state.ancestry_eligible(&sibling));
         let cleared = proof_engine.cleared.lock().unwrap().iter().copied().collect::<HashSet<_>>();
-        assert_eq!(cleared, removed_addresses);
+        assert_eq!(cleared, blocked_addresses);
+    }
+
+    #[tokio::test]
+    async fn disallowed_ancestor_sync_clears_proofs_outside_anchor_subtree() {
+        let root = game_with(1, u32::MAX, 100);
+        let child = game_with(2, 1, 101);
+        let anchor = game_with(3, 1, 102);
+        let protected = game_with(4, 3, 103);
+        let unrelated = game_with(5, u32::MAX, 104);
+        let mut proposer = test_proposer().await;
+        let engine = Arc::new(RecordingProofEngine::default());
+        proposer.proof_engine = engine.clone();
+        *proposer.state.write().await = state(
+            vec![root.clone(), child.clone(), anchor.clone(), protected.clone(), unrelated],
+            Some(anchor),
+        );
+
+        for _ in 0..2 {
+            *engine.cached.lock().unwrap() = Some(vec![0xaa]);
+            engine.cleared.lock().unwrap().clear();
+            proposer.apply_game_sync_actions(vec![(root.index, true)], Vec::new()).await;
+
+            assert_eq!(
+                engine.cleared.lock().unwrap().iter().copied().collect::<HashSet<_>>(),
+                HashSet::from([root.address, child.address])
+            );
+            assert!(engine.cached.lock().unwrap().is_none());
+            let state = proposer.state.read().await;
+            assert_eq!(state.games.len(), 5);
+            assert!(state.invalid_games.is_empty());
+            assert!(!state.ancestry_eligible(&child));
+            assert!(state.ancestry_eligible(&protected));
+            assert_eq!(state.games[&child.index].status, GameStatus::InProgress);
+        }
+
+        proposer.apply_game_sync_actions(vec![(root.index, false)], Vec::new()).await;
+        assert!(proposer.state.read().await.ancestry_eligible(&child));
+    }
+
+    #[tokio::test]
+    async fn sync_clears_descendant_proofs_after_latest_ancestor_disallowance() {
+        let root = game_with(1, u32::MAX, 100);
+        let child = game_with(2, 1, 101);
+        let sibling = game_with(3, 1, 102);
+        let unrelated = game_with(4, u32::MAX, 103);
+        let mut proposer = test_proposer().await;
+        let engine = Arc::new(RecordingProofEngine {
+            cached: StdMutex::new(Some(vec![0xaa])),
+            ..Default::default()
+        });
+        proposer.proof_engine = engine.clone();
+        proposer.l1_view = Arc::new(RecordingL1View {
+            proof_standing: GameStanding { blacklisted: true, retired: false },
+            ..Default::default()
+        });
+        *proposer.state.write().await =
+            state(vec![root.clone(), child.clone(), sibling.clone(), unrelated], None);
+
+        assert_eq!(
+            proposer.latest_ancestry_eligibility(root.index, root.address, false).await.unwrap(),
+            ActionEligibility::Ineligible
+        );
+        proposer.apply_game_sync_actions(Vec::new(), Vec::new()).await;
+        assert_eq!(
+            engine.cleared.lock().unwrap().iter().copied().collect::<HashSet<_>>(),
+            HashSet::from([root.address, child.address, sibling.address])
+        );
+        assert!(engine.cached.lock().unwrap().is_none());
+        let state = proposer.state.read().await;
+        assert_eq!(state.games.len(), 4);
+        assert!(state.invalid_games.is_empty());
+        assert_eq!(state.games[&child.index].status, GameStatus::InProgress);
     }
 
     mod game_sync_classification {
@@ -4899,106 +6927,200 @@ mod tests {
             }
         }
 
-        fn in_progress(
-            lifecycle: GameLifecycle,
-            parent_resolved: bool,
-            owned: bool,
-        ) -> GameSyncFacts {
-            GameSyncFacts::InProgress { index: U256::from(7), lifecycle, parent_resolved, owned }
+        fn bond(credit: U256) -> BondState {
+            BondState {
+                bond_distribution_mode: BondDistributionMode::Normal,
+                credit,
+                refund_mode_credit: U256::ZERO,
+                withdrawal_amount: U256::ZERO,
+                withdrawal_timestamp: U256::ZERO,
+                delay: U256::ZERO,
+            }
         }
 
-        fn defender_wins(
+        fn in_progress(
+            proposal_status: ProposalStatus,
+            parent_status: GameStatus,
+            owned_provable: bool,
+            proposer_created: bool,
+        ) -> GameSyncFacts {
+            GameSyncFacts::InProgress {
+                index: U256::from(7),
+                lifecycle: GameLifecycle { proposal_status, ..lifecycle(GameStatus::InProgress) },
+                parent_status,
+                owned_provable,
+                proposer_created,
+            }
+        }
+
+        fn resolved(
             lifecycle: GameLifecycle,
             bond: BondState,
             canonical_head_index: Option<U256>,
         ) -> GameSyncFacts {
-            GameSyncFacts::DefenderWins {
+            GameSyncFacts::Resolved {
                 index: U256::from(7),
                 game_address: Address::left_padding_from(&[0x77]),
                 lifecycle,
                 bond,
                 canonical_head_index,
+                owned: true,
             }
         }
 
-        #[test]
-        fn classifies_in_progress_resolution_from_immutable_facts() {
-            let facts = in_progress(lifecycle(GameStatus::InProgress), true, true);
-            assert_eq!(
-                classify_game_sync(facts, 100, Address::ZERO).unwrap(),
-                GameSyncAction::Update {
-                    index: U256::from(7),
-                    lifecycle: lifecycle(GameStatus::InProgress),
-                    should_attempt_to_resolve: false,
-                    should_attempt_to_claim_bond: false,
-                    retention: None,
-                }
-            );
-            assert_eq!(
-                classify_game_sync(facts, 101, Address::ZERO).unwrap(),
-                GameSyncAction::Update {
-                    index: U256::from(7),
-                    lifecycle: lifecycle(GameStatus::InProgress),
-                    should_attempt_to_resolve: true,
-                    should_attempt_to_claim_bond: false,
-                    retention: None,
-                }
-            );
+        fn foreign(mut facts: GameSyncFacts) -> GameSyncFacts {
+            if let GameSyncFacts::Resolved { owned, .. } = &mut facts {
+                *owned = false;
+            }
+            facts
+        }
 
-            let proof_facts = in_progress(
-                GameLifecycle {
-                    proposal_status: ProposalStatus::ChallengedAndValidProofProvided,
-                    ..lifecycle(GameStatus::InProgress)
-                },
+        #[test]
+        fn classifies_in_progress_resolution() {
+            let waiting =
+                in_progress(ProposalStatus::Unchallenged, GameStatus::DefenderWins, true, false);
+            assert!(matches!(
+                classify_game_sync(waiting, 100, Address::ZERO, false).unwrap(),
+                GameSyncAction::Update { should_attempt_to_resolve: false, .. }
+            ));
+            assert!(matches!(
+                classify_game_sync(waiting, 101, Address::ZERO, false).unwrap(),
+                GameSyncAction::Update { should_attempt_to_resolve: true, .. }
+            ));
+
+            let proven = in_progress(
+                ProposalStatus::ChallengedAndValidProofProvided,
+                GameStatus::DefenderWins,
                 true,
-                true,
+                false,
             );
             assert!(matches!(
-                classify_game_sync(proof_facts, 0, Address::ZERO).unwrap(),
+                classify_game_sync(proven, 0, Address::ZERO, false).unwrap(),
                 GameSyncAction::Update { should_attempt_to_resolve: true, .. }
+            ));
+
+            let refundable =
+                in_progress(ProposalStatus::Challenged, GameStatus::ChallengerWins, false, true);
+            assert!(matches!(
+                classify_game_sync(refundable, 0, Address::ZERO, true).unwrap(),
+                GameSyncAction::Update { should_attempt_to_resolve: true, .. }
+            ));
+
+            // Owned games this proposer created are resolved once they lose too.
+            let lost =
+                in_progress(ProposalStatus::Challenged, GameStatus::DefenderWins, true, true);
+            assert!(matches!(
+                classify_game_sync(lost, 101, Address::ZERO, false).unwrap(),
+                GameSyncAction::Update { should_attempt_to_resolve: true, .. }
+            ));
+            // A listed non-signer creator's lost game is not resolved by us.
+            let listed_lost =
+                in_progress(ProposalStatus::Challenged, GameStatus::DefenderWins, true, false);
+            assert!(matches!(
+                classify_game_sync(listed_lost, 101, Address::ZERO, false).unwrap(),
+                GameSyncAction::Update { should_attempt_to_resolve: false, .. }
+            ));
+            // A foreign winner is not resolved by us.
+            let foreign_winner =
+                in_progress(ProposalStatus::Unchallenged, GameStatus::DefenderWins, false, false);
+            assert!(matches!(
+                classify_game_sync(foreign_winner, 101, Address::ZERO, false).unwrap(),
+                GameSyncAction::Update { should_attempt_to_resolve: false, .. }
+            ));
+            let unowned_allowed =
+                in_progress(ProposalStatus::Challenged, GameStatus::ChallengerWins, false, true);
+            assert!(matches!(
+                classify_game_sync(unowned_allowed, 0, Address::ZERO, false).unwrap(),
+                GameSyncAction::Update { should_attempt_to_resolve: false, .. }
             ));
         }
 
         #[test]
-        fn classifies_defender_wins_claims_and_retention() {
+        fn classifies_resolved_claims_and_retention() {
             let index = U256::from(7);
             let address = Address::left_padding_from(&[0x77]);
             let finalized =
                 GameLifecycle { is_finalized: true, ..lifecycle(GameStatus::DefenderWins) };
-            let done = BondState {
-                credit: U256::ZERO,
-                withdrawal_amount: U256::ZERO,
-                withdrawal_timestamp: U256::ZERO,
-                delay: U256::ZERO,
-            };
+            let done = bond(U256::ZERO);
+
             assert!(matches!(
-                classify_game_sync(defender_wins(finalized, done, Some(index)), 100, address)
+                classify_game_sync(resolved(finalized, done, Some(index)), 100, address, false,)
                     .unwrap(),
                 GameSyncAction::Update { retention: Some(GameSyncRetention::CanonicalHead), .. }
             ));
             assert!(matches!(
-                classify_game_sync(defender_wins(finalized, done, None), 100, address).unwrap(),
+                classify_game_sync(resolved(finalized, done, None), 100, address, false,).unwrap(),
+                GameSyncAction::Update { retention: Some(GameSyncRetention::Anchor), .. }
+            ));
+            // A foreign registered anchor is kept as the trust boundary.
+            assert!(matches!(
+                classify_game_sync(foreign(resolved(finalized, done, None)), 100, address, false)
+                    .unwrap(),
                 GameSyncAction::Update { retention: Some(GameSyncRetention::Anchor), .. }
             ));
             assert_eq!(
-                classify_game_sync(defender_wins(finalized, done, None), 100, Address::ZERO)
+                classify_game_sync(resolved(finalized, done, None), 100, Address::ZERO, false,)
                     .unwrap(),
-                GameSyncAction::Remove(index)
+                GameSyncAction::Remove { index, lifecycle: finalized, keep_ahead_of_anchor: true }
             );
 
-            let unlock = BondState { credit: U256::ONE, ..done };
+            let unlock = bond(U256::ONE);
             assert!(matches!(
-                classify_game_sync(defender_wins(finalized, unlock, None), 100, Address::ZERO)
+                classify_game_sync(resolved(finalized, unlock, None), 100, Address::ZERO, false,)
+                    .unwrap(),
+                GameSyncAction::Update { should_attempt_to_claim_bond: true, .. }
+            ));
+
+            let refund = BondState {
+                bond_distribution_mode: BondDistributionMode::Undecided,
+                refund_mode_credit: U256::from(2),
+                ..done
+            };
+            assert!(matches!(
+                classify_game_sync(resolved(finalized, refund, None), 100, Address::ZERO, true,)
+                    .unwrap(),
+                GameSyncAction::Update { should_attempt_to_claim_bond: true, .. }
+            ));
+
+            // An open game owing this proposer nothing is closed when its creator is owned or
+            // it is the anchor, then evicted; a foreign record is removed without a close.
+            let open =
+                BondState { bond_distribution_mode: BondDistributionMode::Undecided, ..done };
+            assert!(matches!(
+                classify_game_sync(resolved(finalized, open, None), 100, Address::ZERO, false)
                     .unwrap(),
                 GameSyncAction::Update { should_attempt_to_claim_bond: true, retention: None, .. }
             ));
             assert!(matches!(
+                classify_game_sync(foreign(resolved(finalized, open, None)), 100, address, false)
+                    .unwrap(),
+                GameSyncAction::Update { should_attempt_to_claim_bond: true, retention: None, .. }
+            ));
+            assert_eq!(
                 classify_game_sync(
-                    defender_wins(lifecycle(GameStatus::DefenderWins), unlock, None,),
+                    foreign(resolved(finalized, open, None)),
                     100,
-                    Address::ZERO
+                    Address::ZERO,
+                    false
                 )
                 .unwrap(),
+                GameSyncAction::Remove { index, lifecycle: finalized, keep_ahead_of_anchor: true }
+            );
+            // Credit owed to the signer on a foreign game is still claimed.
+            assert!(matches!(
+                classify_game_sync(
+                    foreign(resolved(finalized, unlock, None)),
+                    100,
+                    Address::ZERO,
+                    false
+                )
+                .unwrap(),
+                GameSyncAction::Update { should_attempt_to_claim_bond: true, .. }
+            ));
+            let unfinalized = lifecycle(GameStatus::DefenderWins);
+            assert!(matches!(
+                classify_game_sync(resolved(unfinalized, open, None), 100, Address::ZERO, false)
+                    .unwrap(),
                 GameSyncAction::Update { should_attempt_to_claim_bond: false, retention: None, .. }
             ));
         }
@@ -5006,45 +7128,107 @@ mod tests {
         #[test]
         fn preserves_bond_conversion_boundaries() {
             let bond = BondState {
-                credit: U256::ZERO,
                 withdrawal_amount: U256::ONE,
                 withdrawal_timestamp: U256::MAX,
-                delay: U256::ZERO,
+                ..bond(U256::ZERO)
             };
             assert!(matches!(
                 classify_game_sync(
-                    defender_wins(lifecycle(GameStatus::DefenderWins), bond, None),
+                    resolved(lifecycle(GameStatus::DefenderWins), bond, None),
                     u64::MAX,
-                    Address::ZERO
+                    Address::ZERO,
+                    false,
                 )
                 .unwrap(),
                 GameSyncAction::Update { should_attempt_to_claim_bond: true, .. }
             ));
 
             let error = classify_game_sync(
-                defender_wins(
+                resolved(
                     lifecycle(GameStatus::DefenderWins),
                     BondState { delay: U256::from(u64::MAX) + U256::ONE, ..bond },
                     None,
                 ),
                 u64::MAX,
                 Address::ZERO,
+                false,
             )
             .unwrap_err();
             assert!(error.to_string().contains("DelayedWETH delay exceeds u64"));
         }
 
         #[test]
-        fn challenger_wins_removes_the_subtree() {
-            assert_eq!(
+        fn challenger_wins_is_tracked_until_closed_and_claimed() {
+            let lifecycle =
+                GameLifecycle { is_finalized: true, ..lifecycle(GameStatus::ChallengerWins) };
+            let index = U256::from(7);
+            let open = BondState {
+                bond_distribution_mode: BondDistributionMode::Undecided,
+                ..bond(U256::ZERO)
+            };
+            assert!(matches!(
+                classify_game_sync(resolved(lifecycle, open, None), 100, Address::ZERO, false)
+                    .unwrap(),
+                GameSyncAction::Update { should_attempt_to_claim_bond: true, .. }
+            ));
+
+            let refund_bond = BondState { refund_mode_credit: U256::from(2), ..open };
+            assert!(matches!(
                 classify_game_sync(
-                    GameSyncFacts::ChallengerWins { index: U256::from(7) },
+                    resolved(lifecycle, refund_bond, None),
                     100,
                     Address::ZERO,
+                    true
                 )
                 .unwrap(),
-                GameSyncAction::RemoveSubtree(U256::from(7))
+                GameSyncAction::Update { should_attempt_to_claim_bond: true, .. }
+            ));
+
+            assert_eq!(
+                classify_game_sync(
+                    resolved(lifecycle, bond(U256::ZERO), None),
+                    100,
+                    Address::ZERO,
+                    false,
+                )
+                .unwrap(),
+                GameSyncAction::Remove { index, lifecycle, keep_ahead_of_anchor: true }
             );
+            // A foreign loser can never become the anchor: only a cached child keeps it.
+            assert_eq!(
+                classify_game_sync(
+                    foreign(resolved(lifecycle, open, None)),
+                    100,
+                    Address::ZERO,
+                    false
+                )
+                .unwrap(),
+                GameSyncAction::Remove { index, lifecycle, keep_ahead_of_anchor: false }
+            );
+        }
+
+        /// A foreign winner stays cached while ahead of the anchor, since it may become the
+        /// anchor; one in refund mode never can.
+        #[test]
+        fn foreign_winner_is_kept_ahead_of_the_anchor_unless_refunded() {
+            let lifecycle =
+                GameLifecycle { is_finalized: true, ..lifecycle(GameStatus::DefenderWins) };
+            let index = U256::from(7);
+            for (bond_distribution_mode, keep_ahead_of_anchor) in
+                [(BondDistributionMode::Normal, true), (BondDistributionMode::Refund, false)]
+            {
+                let done = BondState { bond_distribution_mode, ..bond(U256::ZERO) };
+                assert_eq!(
+                    classify_game_sync(
+                        foreign(resolved(lifecycle, done, None)),
+                        100,
+                        Address::ZERO,
+                        false
+                    )
+                    .unwrap(),
+                    GameSyncAction::Remove { index, lifecycle, keep_ahead_of_anchor }
+                );
+            }
         }
     }
 
@@ -5064,6 +7248,7 @@ mod tests {
                 },
                 game_identity: GameIdentity {
                     sequence_number: U256::from(100),
+                    creator: TEST_SIGNER,
                     ..Default::default()
                 },
                 game_validity: GameValidity {
@@ -5097,7 +7282,7 @@ mod tests {
                 state.cursor = Cursor::from(U256::ZERO);
                 state.anchor_game = Some(anchor);
             }
-            proposer.pending_games.write().await.insert(
+            proposer.state.write().await.pending_games.insert(
                 U256::ZERO,
                 CompactGameSummary {
                     factory_index: U256::ZERO,
@@ -5110,7 +7295,7 @@ mod tests {
 
             proposer.sync_games(BlockId::number(1), 1_000).await.unwrap();
 
-            assert!(proposer.pending_games.read().await.contains_key(&U256::ZERO));
+            assert!(proposer.state.read().await.pending_games.contains_key(&U256::ZERO));
             assert!(proposer.prestates.known_prestates().await.contains(&prestate));
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -5128,7 +7313,322 @@ mod tests {
 
             proposer.sync_games(BlockId::number(1), 1_000).await.unwrap();
 
-            assert!(proposer.pending_games.read().await.contains_key(&U256::ZERO));
+            assert!(proposer.state.read().await.pending_games.contains_key(&U256::ZERO));
+            assert_eq!(view.calls().into_iter().filter(|call| *call == "factory_game").count(), 1);
+        }
+
+        #[tokio::test]
+        async fn tombstoned_pending_parent_blocks_cached_descendant() {
+            let prestate = B256::left_padding_from(&[0x44]);
+            let mut proposer = test_proposer().await;
+            let view = pending_view(prestate);
+            let revalidated_parent_address = view.factory_game.address;
+            proposer.l1_view = Arc::new(view);
+            proposer.superroot_source = Arc::new(UnavailableSuperRootSource);
+            let proof_engine = Arc::new(RecordingProofEngine::default());
+            proposer.proof_engine = proof_engine.clone();
+            let parent = game_with(0, u32::MAX, 100);
+            let cached_descendant =
+                Game { should_attempt_to_claim_bond: true, ..game_with(1, 0, 200) };
+            {
+                let mut state = proposer.state.write().await;
+                state.cursor = Cursor::from(cached_descendant.index);
+                state.games.insert(cached_descendant.index, cached_descendant.clone());
+                state.pending_games.insert(parent.index, CompactGameSummary::from(&parent));
+            }
+
+            proposer
+                .revalidate_pending_games(
+                    &[],
+                    Some(MAX_GAME_DEADLINE_LAG + 1),
+                    Address::ZERO,
+                    BlockId::number(1),
+                )
+                .await
+                .unwrap();
+
+            let state = proposer.state.read().await;
+            assert!(!state.pending_games.contains_key(&parent.index));
+            assert!(state.invalid_games.contains(&parent.index));
+            assert!(state.invalid_games.contains(&cached_descendant.index));
+            let cached_game = state.games.get(&cached_descendant.index).unwrap();
+            assert!(cached_game.should_attempt_to_claim_bond);
+            assert!(!state.ancestry_eligible(cached_game));
+            let cleared =
+                proof_engine.cleared.lock().unwrap().iter().copied().collect::<HashSet<_>>();
+            assert_eq!(
+                cleared,
+                HashSet::from([
+                    parent.address,
+                    revalidated_parent_address,
+                    cached_descendant.address
+                ])
+            );
+        }
+
+        #[tokio::test]
+        async fn tombstoned_pending_anchor_ancestor_retains_claimable_lifecycle() {
+            let prestate = B256::left_padding_from(&[0x55]);
+            let owned_prestate = B256::left_padding_from(&[0x56]);
+            let mut proposer = test_proposer().await;
+            let mut view = pending_view(prestate);
+            view.claim_preflight = Some((
+                U256::from(1),
+                WithdrawalState { amount: U256::ZERO, timestamp: U256::ZERO },
+            ));
+            let revalidated_parent_address = view.factory_game.address;
+            proposer.l1_view = Arc::new(view);
+            proposer.superroot_source = Arc::new(UnavailableSuperRootSource);
+            let proof_engine = Arc::new(RecordingProofEngine::default());
+            proposer.proof_engine = proof_engine.clone();
+            let actions = Arc::new(RecordingActionExecutor::default());
+            proposer.action_executor = actions.clone();
+            let parent = game_with(0, u32::MAX, 100);
+            let middle = Game {
+                absolute_prestate: owned_prestate,
+                should_attempt_to_claim_bond: true,
+                ..game_with(1, 0, 200)
+            };
+            let anchor = game_with(2, 1, 300);
+            proposer.prestates.insert_for_tests(owned_prestate, PrestatePrograms::stub(1)).await;
+            {
+                let mut state = proposer.state.write().await;
+                state.games.insert(middle.index, middle.clone());
+                state.games.insert(anchor.index, anchor.clone());
+                state.anchor_game = Some(anchor.clone());
+                state.pending_games.insert(parent.index, CompactGameSummary::from(&parent));
+            }
+
+            proposer
+                .revalidate_pending_games(
+                    &[],
+                    Some(MAX_GAME_DEADLINE_LAG + 1),
+                    anchor.address,
+                    BlockId::number(1),
+                )
+                .await
+                .unwrap();
+
+            let state = proposer.state.read().await;
+            let cached_middle = state.games.get(&middle.index).unwrap();
+            assert!(cached_middle.should_attempt_to_claim_bond);
+            assert!(!state.ancestry_eligible(cached_middle));
+            assert!(state.invalid_games.contains(&parent.index));
+            assert!(state.invalid_games.contains(&middle.index));
+            assert!(!state.invalid_games.contains(&anchor.index));
+            assert_eq!(state.anchor_game.as_ref().map(|game| game.index), Some(anchor.index));
+            drop(state);
+            let cleared =
+                proof_engine.cleared.lock().unwrap().iter().copied().collect::<HashSet<_>>();
+            assert_eq!(
+                cleared,
+                HashSet::from([parent.address, revalidated_parent_address, middle.address])
+            );
+
+            proposer.claim_bonds().await.unwrap();
+            assert_eq!(
+                *actions.calls.lock(),
+                vec![ActionCall::ClaimCredit {
+                    game: middle.address,
+                    recipient: proposer.proposer_address,
+                }]
+            );
+        }
+
+        #[tokio::test]
+        async fn anchor_promotion_clears_only_inherited_tombstones() {
+            let prestate = B256::left_padding_from(&[0x57]);
+            let mut proposer = test_proposer().await;
+            proposer.l1_view = Arc::new(pending_view(prestate));
+            proposer.superroot_source = Arc::new(UnavailableSuperRootSource);
+            let root = game_with(0, u32::MAX, 100);
+            let promoted = game_with(1, 0, 200);
+            let trusted_child = game_with(2, 1, 300);
+            let independently_invalid = game_with(3, 1, 300);
+            let blocked_sibling = game_with(4, 0, 250);
+            let independently_blocked_child = game_with(5, 3, 400);
+            {
+                let mut state = proposer.state.write().await;
+                for game in [
+                    promoted.clone(),
+                    trusted_child.clone(),
+                    blocked_sibling.clone(),
+                    independently_blocked_child.clone(),
+                ] {
+                    state.games.insert(game.index, game);
+                }
+                state.pending_games.insert(root.index, CompactGameSummary::from(&root));
+                state.pending_games.insert(
+                    independently_invalid.index,
+                    CompactGameSummary::from(&independently_invalid),
+                );
+            }
+
+            proposer
+                .revalidate_pending_games(
+                    &[],
+                    Some(MAX_GAME_DEADLINE_LAG + 1),
+                    Address::ZERO,
+                    BlockId::number(1),
+                )
+                .await
+                .unwrap();
+
+            proposer.sync_anchor_game(promoted.address).await;
+
+            let state = proposer.state.read().await;
+            assert!(state.ancestry_eligible(&trusted_child));
+            assert!(!state.invalid_games.contains(&promoted.index));
+            assert!(!state.invalid_games.contains(&trusted_child.index));
+            assert!(state.invalid_games.contains(&independently_invalid.index));
+            assert!(state.invalid_games.contains(&independently_blocked_child.index));
+            assert!(!state.ancestry_eligible(&independently_blocked_child));
+            assert!(state.invalid_games.contains(&blocked_sibling.index));
+        }
+
+        #[tokio::test]
+        async fn foreign_descendant_after_tombstone_is_removed_without_closing() {
+            let foreign_prestate = B256::left_padding_from(&[0x64]);
+            let foreign = Game {
+                absolute_prestate: foreign_prestate,
+                creator: Address::repeat_byte(0xbb),
+                ..game_with(1, 0, 200)
+            };
+            let view = Arc::new(RecordingL1View {
+                latest_game_index: Some(foreign.index),
+                lifecycle: GameLifecycle {
+                    proposal_status: ProposalStatus::Resolved,
+                    deadline: 0,
+                    parent_index: 0,
+                    status: GameStatus::ChallengerWins,
+                    is_finalized: true,
+                },
+                bond_state: BondState {
+                    bond_distribution_mode: BondDistributionMode::Undecided,
+                    credit: U256::ZERO,
+                    refund_mode_credit: U256::ZERO,
+                    withdrawal_amount: U256::ZERO,
+                    withdrawal_timestamp: U256::ZERO,
+                    delay: U256::ZERO,
+                },
+                ..Default::default()
+            });
+            let mut proposer = test_proposer().await;
+            proposer.l1_view = view.clone();
+            {
+                let mut state = proposer.state.write().await;
+                state.cursor = Cursor::from(foreign.index);
+                state.invalid_games.insert(U256::ZERO);
+                state.games.insert(foreign.index, foreign.clone());
+            }
+
+            proposer.sync_games(BlockId::number(1), 1_000).await.unwrap();
+
+            let state = proposer.state.read().await;
+            assert!(!state.games.contains_key(&foreign.index));
+            assert!(state.invalid_games.contains(&foreign.index));
+            assert_eq!(
+                *view.lifecycle_targets.lock().unwrap(),
+                vec![(foreign.address, foreign.anchor_state_registry, BlockId::number(1))]
+            );
+            assert!(view.calls().contains(&"bond_state"));
+            assert!(!view.calls().contains(&"parent_game_status"));
+            assert!(!view.calls().contains(&"game_standing"));
+        }
+
+        #[tokio::test]
+        async fn unsupported_anchor_preserves_cache_across_syncs() {
+            let anchor_address = Address::left_padding_from(&[0x66]);
+            let mut proposer = test_proposer().await;
+            let view = Arc::new(RecordingL1View {
+                latest_game_index: Some(U256::ZERO),
+                anchor_game: anchor_address,
+                factory_game: FactoryGame { address: anchor_address, game_type: ZK_GAME_TYPE + 1 },
+                ..Default::default()
+            });
+            proposer.l1_view = view.clone();
+
+            let outcome = proposer.sync_state().await.unwrap();
+            assert_eq!(outcome.ancestry_decision, AncestryDecision::UnsupportedAnchor);
+            assert_eq!(outcome.disposition, SyncDisposition::Advanced);
+            let state = proposer.state.read().await;
+            assert!(state.anchor_game.is_none());
+            drop(state);
+            assert_eq!(view.calls().into_iter().filter(|call| *call == "factory_game").count(), 1);
+
+            let unchanged = proposer.sync_state().await.unwrap();
+            assert_eq!(unchanged.disposition, SyncDisposition::UnchangedConfirmedHead);
+            assert_eq!(unchanged.ancestry_decision, AncestryDecision::UnsupportedAnchor);
+            assert_eq!(view.calls().into_iter().filter(|call| *call == "game_type").count(), 1);
+        }
+
+        #[tokio::test]
+        async fn supported_anchor_missing_after_rescan_checks_its_type_once() {
+            let anchor_address = Address::left_padding_from(&[0x77]);
+            let mut proposer = test_proposer().await;
+            let view = Arc::new(RecordingL1View {
+                latest_game_index: Some(U256::ZERO),
+                anchor_game: anchor_address,
+                factory_game: FactoryGame { address: anchor_address, game_type: ZK_GAME_TYPE },
+                game_identity: GameIdentity { sequence_number: U256::MAX, ..Default::default() },
+                ..Default::default()
+            });
+            proposer.l1_view = view.clone();
+            let guarded_address = Address::left_padding_from(&[0x88]);
+            *proposer.creation_guard.lock().await = guard_at(guarded_address, 123);
+
+            assert!(
+                proposer
+                    .sync_state()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("registered anchor remained unavailable")
+            );
+            assert_eq!(view.calls().into_iter().filter(|call| *call == "game_type").count(), 1);
+            let guard = proposer.creation_guard.lock().await.clone();
+            assert_eq!(
+                guard.map(|guard| (guard.address, guard.sequence_number)),
+                Some((guarded_address, 123))
+            );
+        }
+
+        #[tokio::test]
+        async fn missing_registered_anchor_is_recovered_by_rescan() {
+            let prestate = B256::left_padding_from(&[0x77]);
+            let game = Game {
+                address: Address::left_padding_from(&[0x77]),
+                ..game_with(0, u32::MAX, 100)
+            };
+            let mut proposer = test_proposer().await;
+            proposer.superroot_source = Arc::new(UnavailableSuperRootSource);
+            let view = Arc::new(RecordingL1View {
+                latest_game_index: Some(game.index),
+                anchor_game: game.address,
+                factory_game: FactoryGame { address: game.address, game_type: ZK_GAME_TYPE },
+                game_identity: GameIdentity {
+                    sequence_number: U256::from(game.l2_sequence_number),
+                    ..Default::default()
+                },
+                game_validity: GameValidity {
+                    root_claim: B256::ZERO,
+                    was_respected: true,
+                    status: GameStatus::InProgress,
+                    absolute_prestate: prestate,
+                },
+                ..Default::default()
+            });
+            proposer.l1_view = view.clone();
+            {
+                let mut state = proposer.state.write().await;
+                state.cursor = Cursor::from(game.index);
+            }
+
+            assert_eq!(proposer.sync_state().await.unwrap().disposition, SyncDisposition::Advanced);
+            let state = proposer.state.read().await;
+            assert_eq!(state.anchor_game.as_ref().map(|game| game.address), Some(game.address));
+            assert_eq!(state.canonical_head_index, Some(game.index));
+            drop(state);
             assert_eq!(view.calls().into_iter().filter(|call| *call == "factory_game").count(), 1);
         }
     }
@@ -5143,28 +7643,10 @@ mod tests {
         let mut proposer = test_proposer().await;
         proposer.l1_view = unsupported.clone();
         assert!(matches!(
-            proposer.fetch_game(U256::ZERO, BlockId::number(1)).await.unwrap(),
+            proposer.fetch_game(U256::ZERO, Address::ZERO, BlockId::number(1)).await.unwrap(),
             GameFetchResult::UnsupportedType { game_address: address } if address == game_address
         ));
         assert_eq!(unsupported.calls(), vec!["factory_game"]);
-
-        let invalid_parent = Arc::new(RecordingL1View {
-            factory_game: FactoryGame { address: game_address, game_type: ZK_GAME_TYPE },
-            game_claim: GameClaim {
-                status: ProposalStatus::Unchallenged as u8,
-                deadline: 2_000,
-                parent_index: 7,
-            },
-            ..Default::default()
-        });
-        let mut proposer = test_proposer().await;
-        proposer.l1_view = invalid_parent.clone();
-        proposer.state.write().await.invalid_games.insert(U256::from(7));
-        assert!(matches!(
-            proposer.fetch_game(U256::ZERO, BlockId::number(1)).await.unwrap(),
-            GameFetchResult::InvalidGame { .. }
-        ));
-        assert_eq!(invalid_parent.calls(), vec!["factory_game", "game_claim"]);
 
         let sequence_overflow = Arc::new(RecordingL1View {
             factory_game: FactoryGame { address: game_address, game_type: ZK_GAME_TYPE },
@@ -5174,7 +7656,7 @@ mod tests {
         let mut proposer = test_proposer().await;
         proposer.l1_view = sequence_overflow.clone();
         assert!(matches!(
-            proposer.fetch_game(U256::ZERO, BlockId::number(1)).await.unwrap(),
+            proposer.fetch_game(U256::ZERO, Address::ZERO, BlockId::number(1)).await.unwrap(),
             GameFetchResult::InvalidGame { .. }
         ));
         assert_eq!(
@@ -5195,7 +7677,11 @@ mod tests {
                 address: Address::left_padding_from(&[0x44]),
                 game_type: ZK_GAME_TYPE,
             },
-            game_identity: GameIdentity { sequence_number: U256::from(100), ..Default::default() },
+            game_identity: GameIdentity {
+                sequence_number: U256::from(100),
+                creator: Address::repeat_byte(0x5a),
+                ..Default::default()
+            },
             game_validity: GameValidity {
                 root_claim: B256::ZERO,
                 was_respected: true,
@@ -5204,12 +7690,14 @@ mod tests {
             },
             ..Default::default()
         });
-        let mut proposer = test_proposer().await;
+        let config =
+            ProposerConfig { owned_creators: vec![Address::repeat_byte(0x5a)], ..test_config() };
+        let mut proposer = test_proposer_with(config).await;
         proposer.l1_view = view.clone();
         proposer.superroot_source = Arc::new(UnavailableSuperRootSource);
 
         assert!(matches!(
-            proposer.fetch_game(U256::ZERO, BlockId::number(1)).await.unwrap(),
+            proposer.fetch_game(U256::ZERO, Address::ZERO, BlockId::number(1)).await.unwrap(),
             GameFetchResult::Pending { index, deadline: 2_000, prestate: observed, .. }
                 if index == U256::ZERO && observed == prestate
         ));
@@ -5229,39 +7717,95 @@ mod tests {
         enum Expected {
             Pending,
             Invalid,
+            LifecycleOnly,
             Valid,
         }
 
         let canonical = B256::repeat_byte(0x11);
+        // The game's L1 head is block 11.
         let cases = [
-            (100, absent_super_root_at_timestamp(99), canonical, Expected::Pending),
+            (100, absent_super_root_at_timestamp(99), canonical, false, Expected::Pending),
             (
-                super::MAX_GAME_DEADLINE_LAG + 101,
+                super::MAX_FUTURE_GAME_TIMESTAMP_LAG + 101,
                 absent_super_root_at_timestamp(100),
                 canonical,
+                false,
                 Expected::Invalid,
             ),
-            (100, super_root_at_timestamp(100, canonical, 12, 11), canonical, Expected::Valid),
+            (
+                100,
+                super_root_at_timestamp(100, canonical, 12, 11),
+                canonical,
+                false,
+                Expected::Valid,
+            ),
             (
                 100,
                 super_root_at_timestamp(100, canonical, 12, 11),
                 B256::repeat_byte(0x22),
+                false,
                 Expected::Invalid,
+            ),
+            (
+                100,
+                super_root_at_timestamp(100, canonical, 12, 11),
+                B256::repeat_byte(0x22),
+                true,
+                Expected::LifecycleOnly,
             ),
             (
                 100,
                 super_root_at_timestamp(100, canonical, 11, 11),
                 B256::repeat_byte(0x22),
+                false,
+                Expected::Pending,
+            ),
+            (
+                100,
+                super_root_at_timestamp(100, canonical, 11, 11),
+                B256::repeat_byte(0x22),
+                true,
+                Expected::Pending,
+            ),
+            // Canonical root, but a trusted response needs L1 block 12, past the game's L1 head.
+            (
+                100,
+                super_root_at_timestamp(100, canonical, 13, 12),
+                canonical,
+                false,
+                Expected::Invalid,
+            ),
+            (
+                100,
+                super_root_at_timestamp(100, canonical, 13, 12),
+                canonical,
+                true,
+                Expected::LifecycleOnly,
+            ),
+            // The same requirement from an untrusted response (current_l1 == required_l1) defers.
+            (
+                100,
+                super_root_at_timestamp(100, canonical, 12, 12),
+                canonical,
+                false,
                 Expected::Pending,
             ),
         ];
 
-        for (sequence_number, super_root_at, claim, expected) in cases {
+        let listed = Address::repeat_byte(0x5a);
+        let foreign = Address::repeat_byte(0xbb);
+        for (sequence_number, super_root_at, claim, own_game, expected) in cases {
             let game_address = Address::repeat_byte(0x44);
+            let config = ProposerConfig { owned_creators: vec![listed], ..test_config() };
+            let mut proposer = test_proposer_with(config).await;
+            // Rows that are not the signer's own game use a listed creator: validated, but not
+            // retained through the signer-only lifecycle paths.
+            let creator = if own_game { proposer.proposer_address } else { listed };
             let view = Arc::new(RecordingL1View {
                 factory_game: FactoryGame { address: game_address, game_type: ZK_GAME_TYPE },
                 game_identity: GameIdentity {
                     sequence_number: U256::from(sequence_number),
+                    creator,
                     ..Default::default()
                 },
                 game_validity: GameValidity {
@@ -5270,25 +7814,282 @@ mod tests {
                     status: GameStatus::InProgress,
                     absolute_prestate: B256::ZERO,
                 },
+                game_l1_head_number: 11,
                 ..Default::default()
             });
-            let mut proposer = test_proposer().await;
             proposer.l1_view = view;
             proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
                 horizon: ProposalHorizon { safe_timestamp: 100, finalized_timestamp: 100 },
                 roots: vec![(sequence_number, super_root_at)],
             });
 
-            let result = proposer.fetch_game(U256::ZERO, BlockId::number(1)).await.unwrap();
+            let result =
+                proposer.fetch_game(U256::ZERO, Address::ZERO, BlockId::number(1)).await.unwrap();
             assert!(match expected {
                 Expected::Pending => matches!(result, GameFetchResult::Pending { .. }),
                 Expected::Invalid => matches!(result, GameFetchResult::InvalidGame { .. }),
+                Expected::LifecycleOnly => matches!(
+                    result,
+                    GameFetchResult::LifecycleOnly { game_address: observed, .. }
+                        if observed == game_address
+                ),
                 Expected::Valid => matches!(
                     result,
                     GameFetchResult::ValidGame { game_address: observed, .. }
                         if observed == game_address
                 ),
             });
+        }
+
+        // A foreign creator's game is cached as a record without consulting the supernode.
+        let mut proposer = test_proposer().await;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            factory_game: FactoryGame {
+                address: Address::repeat_byte(0x44),
+                game_type: ZK_GAME_TYPE,
+            },
+            game_identity: GameIdentity {
+                sequence_number: U256::from(super::MAX_FUTURE_GAME_TIMESTAMP_LAG + 101),
+                creator: foreign,
+                ..Default::default()
+            },
+            game_validity: GameValidity {
+                root_claim: B256::repeat_byte(0x22),
+                was_respected: false,
+                status: GameStatus::ChallengerWins,
+                absolute_prestate: B256::ZERO,
+            },
+            ..Default::default()
+        });
+        proposer.superroot_source = Arc::new(UnavailableSuperRootSource);
+        assert!(matches!(
+            proposer.fetch_game(U256::ZERO, Address::ZERO, BlockId::number(1)).await.unwrap(),
+            GameFetchResult::ValidGame { game_address, deadline: 2_000 }
+                if game_address == Address::repeat_byte(0x44)
+        ));
+        let state = proposer.state.read().await;
+        assert!(state.games.contains_key(&U256::ZERO));
+        assert!(state.pending_games.is_empty());
+    }
+
+    #[tokio::test]
+    async fn anchor_validation_uses_one_l1_snapshot() {
+        let pinned = canonical_super_root_at_timestamp(100);
+        let latest = canonical_super_root_at_timestamp(200);
+        let head = L1BlockRef { hash: B256::repeat_byte(0x11), number: 1, timestamp: 1_000 };
+        let mut proposer = test_proposer().await;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            latest_head: Some(head),
+            registered_args: ZKGameArgs {
+                anchor_state_registry: Address::repeat_byte(0xbb),
+                ..RecordingL1View::default().registered_args
+            },
+            anchor_root: AnchorRoot {
+                root: latest.root.as_ref().unwrap().super_root,
+                sequence_number: U256::from(200),
+            },
+            anchor_snapshot: Some((
+                head.hash,
+                Address::repeat_byte(0xaa),
+                AnchorRoot {
+                    root: pinned.root.as_ref().unwrap().super_root,
+                    sequence_number: U256::from(100),
+                },
+            )),
+            ..Default::default()
+        });
+        proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+            horizon: ProposalHorizon { safe_timestamp: 200, finalized_timestamp: 200 },
+            roots: vec![(100, pinned), (200, latest)],
+        });
+
+        proposer.validate_and_init().await.unwrap();
+
+        assert_eq!(proposer.state.read().await.canonical_head_sequence_number, Some(100));
+    }
+
+    #[tokio::test]
+    async fn creation_pauses_when_registered_verifier_rejects_this_sdk() {
+        let prestate = B256::left_padding_from(&[0x11]);
+        let registered_adapter = Address::repeat_byte(0x71);
+        let registered_args = ZKGameArgs {
+            absolute_prestate: prestate,
+            verifier: registered_adapter,
+            ..RecordingL1View::default().registered_args
+        };
+        let programs = PrestatePrograms::stub(1);
+
+        // Network mode: a foreign VERIFIER_HASH on the registered adapter pauses creation
+        // before the prestate gate runs (key setup is never kicked). Real proving keys need
+        // a real ELF, so the latch is the observable that separates the two rejections.
+        let config = ProposerConfig { proof_provider: ProofProviderKind::Network, ..test_config() };
+        let mut proposer = test_proposer_with(config.clone()).await;
+        proposer.prestates.insert_for_tests(prestate, programs.clone()).await;
+        let view = Arc::new(RecordingL1View {
+            verifier_hash: B256::repeat_byte(0xaa),
+            registered_args: registered_args.clone(),
+            ..Default::default()
+        });
+        proposer.l1_view = view.clone();
+        assert!(!proposer.registered_args_usable_for_creation().await.unwrap());
+        assert_eq!(*view.verifier_targets.lock().unwrap(), vec![registered_adapter]);
+        assert!(!proposer.prestates.setup_kicked_for_tests(prestate).await);
+
+        // Network mode with the matching hash reaches the prestate gate.
+        let mut proposer = test_proposer_with(config).await;
+        proposer.prestates.insert_for_tests(prestate, programs.clone()).await;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            registered_args: registered_args.clone(),
+            ..Default::default()
+        });
+        assert!(!proposer.registered_args_usable_for_creation().await.unwrap());
+        assert!(proposer.prestates.setup_kicked_for_tests(prestate).await);
+
+        // Mock mode: the hash is read but never compared.
+        let mut proposer = test_proposer().await;
+        proposer.prestates.insert_for_tests(prestate, programs).await;
+        let view = Arc::new(RecordingL1View {
+            verifier_hash: B256::repeat_byte(0xaa),
+            registered_args,
+            ..Default::default()
+        });
+        proposer.l1_view = view.clone();
+        assert!(proposer.registered_args_usable_for_creation().await.unwrap());
+        assert_eq!(*view.verifier_targets.lock().unwrap(), vec![registered_adapter]);
+    }
+
+    /// Planning and dispatch are separate tasks; a registration rotated in between must not
+    /// bond a game this SDK cannot defend.
+    #[tokio::test]
+    async fn creation_dispatch_rechecks_the_registration() {
+        let root = B256::repeat_byte(0x11);
+        let config = ProposerConfig { proof_provider: ProofProviderKind::Network, ..test_config() };
+        let mut proposer = test_proposer_with(config).await;
+        // The registered prestate is loaded, so only the verifier can stop dispatch.
+        proposer.prestates.insert_for_tests(B256::ZERO, PrestatePrograms::stub(1)).await;
+        let view = Arc::new(RecordingL1View {
+            verifier_hash: B256::repeat_byte(0xaa),
+            ..Default::default()
+        });
+        proposer.l1_view = view.clone();
+        proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+            horizon: ProposalHorizon { safe_timestamp: 100, finalized_timestamp: 100 },
+            roots: vec![(100, super_root_at_timestamp(100, root, 12, 11))],
+        });
+        let actions = Arc::new(RecordingActionExecutor::default());
+        proposer.action_executor = actions.clone();
+
+        proposer.handle_game_creation(100, u32::MAX).await.unwrap();
+
+        assert!(actions.calls.lock().is_empty());
+        assert!(proposer.in_flight_creation.lock().await.is_none());
+        assert_eq!(*view.verifier_targets.lock().unwrap(), vec![Address::ZERO]);
+        assert!(!proposer.prestates.setup_kicked_for_tests(B256::ZERO).await);
+    }
+
+    #[tokio::test]
+    async fn prove_game_gives_up_before_proving_when_game_verifier_rejects_this_sdk() {
+        let game_adapter = Address::repeat_byte(0x72);
+        let game = game_with(7, u32::MAX, 101);
+        let view = Arc::new(RecordingL1View {
+            verifier_hash: B256::repeat_byte(0xaa),
+            registered_args: ZKGameArgs {
+                verifier: Address::repeat_byte(0x71),
+                ..RecordingL1View::default().registered_args
+            },
+            proof_inputs: ProofInputs { verifier: game_adapter, ..Default::default() },
+            ..Default::default()
+        });
+        let engine = Arc::new(RecordingProofEngine::default());
+        let config = ProposerConfig { proof_provider: ProofProviderKind::Network, ..test_config() };
+        let mut proposer = test_proposer_with(config).await;
+        proposer.l1_view = view.clone();
+        proposer.proof_engine = engine.clone();
+        proposer.state.write().await.games.insert(game.index, game.clone());
+
+        let outcome = proposer.prove_game(game.address).await.unwrap();
+        assert_eq!(outcome, TaskSuccess::TerminallyUnprovable);
+
+        assert!(engine.calls.lock().unwrap().is_empty());
+        assert!(proposer.undefendable.lock().await.contains(&game.address));
+        assert_eq!(*view.verifier_targets.lock().unwrap(), vec![game_adapter]);
+    }
+
+    #[tokio::test]
+    async fn anchor_validation_rejects_mismatched_starting_root() {
+        let canonical = canonical_super_root_at_timestamp(100);
+        let mut proposer = test_proposer().await;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            anchor_root: AnchorRoot {
+                root: B256::repeat_byte(0xff),
+                sequence_number: U256::from(100),
+            },
+            ..Default::default()
+        });
+        proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+            horizon: ProposalHorizon { safe_timestamp: 200, finalized_timestamp: 200 },
+            roots: vec![(100, canonical)],
+        });
+
+        assert!(
+            proposer.validate_and_init().await.is_err(),
+            "initialization accepted a mismatched anchor root"
+        );
+        assert_eq!(proposer.state.read().await.canonical_head_sequence_number, None);
+    }
+
+    #[tokio::test]
+    async fn anchor_validation_rejects_zero_root_and_timestamp_overflow() {
+        for anchor in [
+            AnchorRoot { root: B256::ZERO, sequence_number: U256::ZERO },
+            AnchorRoot { root: B256::repeat_byte(0x11), sequence_number: U256::MAX },
+        ] {
+            let mut proposer = test_proposer().await;
+            proposer.l1_view =
+                Arc::new(RecordingL1View { anchor_root: anchor, ..Default::default() });
+            proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+                horizon: ProposalHorizon {
+                    safe_timestamp: u64::MAX,
+                    finalized_timestamp: u64::MAX,
+                },
+                roots: vec![
+                    (0, super_root_at_timestamp(0, anchor.root, 12, 11)),
+                    (u64::MAX, super_root_at_timestamp(u64::MAX, anchor.root, 12, 11)),
+                ],
+            });
+
+            assert!(proposer.validate_and_init().await.is_err());
+            assert_eq!(proposer.state.read().await.canonical_head_sequence_number, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn anchor_validation_timestamp_zero_requires_trusted_matching_data() {
+        let canonical = canonical_super_root_at_timestamp(0);
+        let mut untrusted = canonical.clone();
+        untrusted.response.current_l1.number =
+            untrusted.response.data.as_ref().unwrap().verified_required_l1.number;
+        for (response, expected) in [
+            (Some(canonical.clone()), Some(0)),
+            (Some(untrusted), None),
+            (Some(absent_super_root_at_timestamp(0)), None),
+            (None, None),
+        ] {
+            let mut proposer = test_proposer().await;
+            proposer.l1_view = Arc::new(RecordingL1View {
+                anchor_root: AnchorRoot {
+                    root: canonical.root.as_ref().unwrap().super_root,
+                    sequence_number: U256::ZERO,
+                },
+                ..Default::default()
+            });
+            proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+                horizon: ProposalHorizon { safe_timestamp: 100, finalized_timestamp: 100 },
+                roots: response.into_iter().map(|response| (0, response)).collect(),
+            });
+
+            assert_eq!(proposer.validate_and_init().await.is_ok(), expected.is_some());
+            assert_eq!(proposer.state.read().await.canonical_head_sequence_number, expected);
         }
     }
 
@@ -5312,7 +8113,10 @@ mod tests {
                     weth,
                 },
                 anchor_root: AnchorRoot {
-                    root: B256::left_padding_from(&[sequence_number as u8]),
+                    root: canonical_super_root_at_timestamp(sequence_number)
+                        .root
+                        .unwrap()
+                        .super_root,
                     sequence_number: U256::from(sequence_number),
                 },
                 ..Default::default()
@@ -5339,34 +8143,23 @@ mod tests {
         );
         let mut proposer = test_proposer().await;
         for prestate in [first_prestate, second_prestate] {
-            proposer
-                .prestates
-                .insert_for_tests(
-                    prestate,
-                    PrestatePrograms { aggregation_elf: vec![1], range_elf: vec![1] },
-                )
-                .await;
+            proposer.prestates.insert_for_tests(prestate, PrestatePrograms::stub(1)).await;
         }
+        proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+            horizon: ProposalHorizon { safe_timestamp: 200, finalized_timestamp: 200 },
+            roots: vec![
+                (100, canonical_super_root_at_timestamp(100)),
+                (200, canonical_super_root_at_timestamp(200)),
+            ],
+        });
 
-        proposer.l1_view = first.clone();
+        proposer.l1_view = first;
         assert_eq!(proposer.startup_validations().await.unwrap(), 100);
-        proposer.l1_view = second.clone();
+        proposer.l1_view = second;
         assert_eq!(proposer.startup_validations().await.unwrap(), 200);
 
         assert_eq!(proposer.max_challenge_duration.get(), Some(&10));
         assert_eq!(proposer.max_prove_duration.get(), Some(&20));
-        assert_eq!(
-            *first.anchor_targets.lock().unwrap(),
-            vec![(first_registry, BlockId::latest())]
-        );
-        assert_eq!(
-            *second.anchor_targets.lock().unwrap(),
-            vec![(second_registry, BlockId::latest())]
-        );
-        let expected_blocks =
-            vec![("registered_game_args", BlockId::latest()), ("anchor_root", BlockId::latest())];
-        assert_eq!(first.block_calls(), expected_blocks);
-        assert_eq!(second.block_calls(), expected_blocks);
     }
 
     #[tokio::test]
@@ -5411,13 +8204,7 @@ mod tests {
         let mut game = game_with(7, u32::MAX, 100);
         game.absolute_prestate = prestate;
         game.should_attempt_to_claim_bond = true;
-        proposer
-            .prestates
-            .insert_for_tests(
-                prestate,
-                PrestatePrograms { aggregation_elf: vec![1], range_elf: vec![1] },
-            )
-            .await;
+        proposer.prestates.insert_for_tests(prestate, PrestatePrograms::stub(1)).await;
         proposer.state.write().await.games.insert(game.index, game.clone());
 
         assert_eq!(
@@ -5428,7 +8215,7 @@ mod tests {
         proposer.claim_bonds().await.unwrap();
 
         assert_eq!(
-            *actions.calls.lock().unwrap(),
+            *actions.calls.lock(),
             vec![
                 ActionCall::Create { root_claim, extra_data, init_bond: U256::ZERO },
                 ActionCall::Resolve(game.address),
@@ -5438,6 +8225,274 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn anchor_sync_retry_reuses_cached_proof() {
+        let starting_root = B256::repeat_byte(0x11);
+        let root_claim = B256::repeat_byte(0x22);
+        let parent = game_with(1, u32::MAX, 100);
+        let game = game_with(2, 1, 101);
+        let view = Arc::new(RecordingL1View {
+            anchor_game: parent.address,
+            proof_inputs: ProofInputs {
+                l1_head: B256::repeat_byte(0x33),
+                l1_head_number: 20,
+                starting_root,
+                starting_sequence_number: 100,
+                root_claim,
+                sequence_number: 101,
+                verifier: Address::ZERO,
+            },
+            ..Default::default()
+        });
+        let engine =
+            Arc::new(RecordingProofEngine { proof: vec![0xaa, 0xbb], ..Default::default() });
+        let actions = Arc::new(RecordingActionExecutor::default());
+        let mut proposer = test_proposer().await;
+        proposer.l1_view = view;
+        proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+            horizon: ProposalHorizon { safe_timestamp: 101, finalized_timestamp: 101 },
+            roots: vec![
+                (100, super_root_at_timestamp(100, starting_root, 12, 10)),
+                (101, super_root_at_timestamp(101, root_claim, 12, 10)),
+            ],
+        });
+        proposer.proof_engine = engine.clone();
+        proposer.action_executor = actions.clone();
+        *proposer.state.write().await = state(vec![parent.clone(), game.clone()], None);
+
+        let first = proposer.prove_game(game.address).await.unwrap();
+        assert_eq!(first, TaskSuccess::Completed);
+        assert_eq!(engine.generations.load(AtomicOrdering::SeqCst), 1);
+        assert!(actions.calls.lock().is_empty());
+        assert!(engine.cached.lock().unwrap().is_some());
+        assert!(engine.cleared.lock().unwrap().is_empty());
+
+        proposer.sync_anchor_game(parent.address).await;
+        let second = proposer.prove_game(game.address).await.unwrap();
+        assert_eq!(second, TaskSuccess::Completed);
+        assert_eq!(engine.calls.lock().unwrap().len(), 2);
+        assert_eq!(actions.calls.lock().len(), 1);
+        assert_eq!(
+            engine.generations.load(AtomicOrdering::SeqCst),
+            1,
+            "retrying after anchor synchronization must reuse the completed proof"
+        );
+        assert_eq!(*engine.cleared.lock().unwrap(), vec![game.address]);
+        assert!(engine.cached.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_ancestor_loss_retains_proof_until_sync_confirms_loss() {
+        let starting_root = B256::repeat_byte(0x11);
+        let root_claim = B256::repeat_byte(0x22);
+        let parent = game_with(1, u32::MAX, 100);
+        let game = game_with(2, 1, 101);
+        let observed_head =
+            L1BlockRef { hash: B256::repeat_byte(0x44), number: 31, timestamp: 1_000 };
+        let mut proposer = test_proposer().await;
+        proposer.config.sync_l1_confirmations = 1;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            latest_head: Some(observed_head),
+            game_statuses: HashMap::from([(parent.address, GameStatus::ChallengerWins as u8)]),
+            proof_inputs: ProofInputs {
+                l1_head: B256::repeat_byte(0x33),
+                l1_head_number: 20,
+                starting_root,
+                starting_sequence_number: 100,
+                root_claim,
+                sequence_number: 101,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+            horizon: ProposalHorizon { safe_timestamp: 101, finalized_timestamp: 101 },
+            roots: vec![
+                (100, super_root_at_timestamp(100, starting_root, 12, 10)),
+                (101, super_root_at_timestamp(101, root_claim, 12, 10)),
+            ],
+        });
+        let engine =
+            Arc::new(RecordingProofEngine { proof: vec![0xaa, 0xbb], ..Default::default() });
+        let actions = Arc::new(RecordingActionExecutor::default());
+        proposer.proof_engine = engine.clone();
+        proposer.action_executor = actions.clone();
+        *proposer.state.write().await = state(vec![parent.clone(), game.clone()], None);
+        proposer.state.write().await.cursor = Cursor::from(game.index);
+
+        assert_eq!(proposer.prove_game(game.address).await.unwrap(), TaskSuccess::Completed);
+        assert_eq!(engine.generations.load(AtomicOrdering::SeqCst), 1);
+        assert!(engine.cached.lock().unwrap().is_some());
+        assert!(engine.cleared.lock().unwrap().is_empty());
+        assert!(actions.calls.lock().is_empty());
+        assert!(proposer.state.read().await.invalid_games.is_empty());
+
+        let lifecycle = RecordingL1View::default().lifecycle;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            latest_head: Some(L1BlockRef {
+                hash: B256::repeat_byte(0x55),
+                number: observed_head.number + 1,
+                timestamp: observed_head.timestamp + 1,
+            }),
+            block_ref: Some(observed_head),
+            latest_game_index: Some(game.index),
+            parent_status: GameStatus::ChallengerWins as u8,
+            lifecycles: HashMap::from([
+                (
+                    parent.address,
+                    GameLifecycle {
+                        status: GameStatus::ChallengerWins,
+                        proposal_status: ProposalStatus::Resolved,
+                        ..lifecycle
+                    },
+                ),
+                (game.address, GameLifecycle { parent_index: 1, ..lifecycle }),
+            ]),
+            ..Default::default()
+        });
+        proposer.prestates.insert_for_tests(B256::ZERO, PrestatePrograms::stub(1)).await;
+        proposer.sync_state().await.unwrap();
+
+        assert_eq!(
+            proposer.last_successful_sync.read().await.as_ref().unwrap().pinned_l1,
+            observed_head
+        );
+        let invalid = &proposer.state.read().await.invalid_games;
+        assert!(invalid.contains(&parent.index));
+        assert!(invalid.contains(&game.index));
+        assert!(engine.cleared.lock().unwrap().contains(&game.address));
+        assert!(engine.cached.lock().unwrap().is_none());
+        assert!(actions.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn anchor_sync_during_rpc_reads_reuses_cached_proof() {
+        let starting_root = B256::repeat_byte(0x11);
+        let root_claim = B256::repeat_byte(0x22);
+        let parent = Game {
+            status: GameStatus::DefenderWins,
+            proposal_status: ProposalStatus::Resolved,
+            ..game_with(1, u32::MAX, 100)
+        };
+        let game = game_with(2, 1, 101);
+        let proof_inputs = ProofInputs {
+            l1_head: B256::repeat_byte(0x33),
+            l1_head_number: 20,
+            starting_root,
+            starting_sequence_number: 100,
+            root_claim,
+            sequence_number: 101,
+            ..Default::default()
+        };
+        let barrier = Arc::new(Barrier::new(2));
+        let mut proposer = test_proposer().await;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            proof_inputs,
+            game_statuses: HashMap::from([(parent.address, GameStatus::DefenderWins as u8)]),
+            game_status_barrier: StdMutex::new(Some(barrier.clone())),
+            ..Default::default()
+        });
+        proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+            horizon: ProposalHorizon { safe_timestamp: 101, finalized_timestamp: 101 },
+            roots: vec![
+                (100, super_root_at_timestamp(100, starting_root, 12, 10)),
+                (101, super_root_at_timestamp(101, root_claim, 12, 10)),
+            ],
+        });
+        let engine =
+            Arc::new(RecordingProofEngine { proof: vec![0xaa, 0xbb], ..Default::default() });
+        let actions = Arc::new(RecordingActionExecutor::default());
+        proposer.proof_engine = engine.clone();
+        proposer.action_executor = actions.clone();
+        *proposer.state.write().await = state(vec![parent.clone(), game.clone()], None);
+
+        let (first, ()) = tokio::join!(proposer.prove_game(game.address), async {
+            barrier.wait().await;
+            proposer.sync_anchor_game(parent.address).await;
+            barrier.wait().await;
+        });
+        assert_eq!(first.unwrap(), TaskSuccess::Completed);
+        assert_eq!(engine.generations.load(AtomicOrdering::SeqCst), 1);
+        assert!(engine.cached.lock().unwrap().is_some());
+        assert!(engine.cleared.lock().unwrap().is_empty());
+        assert!(actions.calls.lock().is_empty());
+
+        proposer.l1_view = Arc::new(RecordingL1View {
+            proof_inputs,
+            anchor_game: parent.address,
+            ..Default::default()
+        });
+        assert_eq!(proposer.prove_game(game.address).await.unwrap(), TaskSuccess::Completed);
+        assert_eq!(engine.calls.lock().unwrap().len(), 2);
+        assert_eq!(engine.generations.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(actions.calls.lock().len(), 1);
+        assert_eq!(*engine.cleared.lock().unwrap(), vec![game.address]);
+        assert!(engine.cached.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ineligible_game_during_anchor_sync_clears_cached_proof() {
+        for evict_game in [false, true] {
+            let starting_root = B256::repeat_byte(0x11);
+            let root_claim = B256::repeat_byte(0x22);
+            let parent = Game {
+                status: GameStatus::DefenderWins,
+                proposal_status: ProposalStatus::Resolved,
+                ..game_with(1, u32::MAX, 100)
+            };
+            let game = game_with(2, 1, 101);
+            let proof_inputs = ProofInputs {
+                l1_head: B256::repeat_byte(0x33),
+                l1_head_number: 20,
+                starting_root,
+                starting_sequence_number: 100,
+                root_claim,
+                sequence_number: 101,
+                ..Default::default()
+            };
+            let barrier = Arc::new(Barrier::new(2));
+            let mut proposer = test_proposer().await;
+            proposer.l1_view = Arc::new(RecordingL1View {
+                proof_inputs,
+                game_statuses: HashMap::from([(parent.address, GameStatus::DefenderWins as u8)]),
+                game_status_barrier: StdMutex::new(Some(barrier.clone())),
+                ..Default::default()
+            });
+            proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+                horizon: ProposalHorizon { safe_timestamp: 101, finalized_timestamp: 101 },
+                roots: vec![
+                    (100, super_root_at_timestamp(100, starting_root, 12, 10)),
+                    (101, super_root_at_timestamp(101, root_claim, 12, 10)),
+                ],
+            });
+            let engine =
+                Arc::new(RecordingProofEngine { proof: vec![0xaa, 0xbb], ..Default::default() });
+            let actions = Arc::new(RecordingActionExecutor::default());
+            proposer.proof_engine = engine.clone();
+            proposer.action_executor = actions.clone();
+            *proposer.state.write().await = state(vec![parent.clone(), game.clone()], None);
+
+            let (result, ()) = tokio::join!(proposer.prove_game(game.address), async {
+                barrier.wait().await;
+                proposer.sync_anchor_game(parent.address).await;
+                {
+                    let mut state = proposer.state.write().await;
+                    if evict_game {
+                        state.games.remove(&game.index);
+                    } else {
+                        state.games.get_mut(&game.index).unwrap().disallowed = true;
+                    }
+                }
+                barrier.wait().await;
+            });
+            assert_eq!(result.unwrap(), TaskSuccess::Completed);
+            assert_eq!(engine.generations.load(AtomicOrdering::SeqCst), 1);
+            assert_eq!(*engine.cleared.lock().unwrap(), vec![game.address]);
+            assert!(engine.cached.lock().unwrap().is_none());
+            assert!(actions.calls.lock().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -5454,6 +8509,7 @@ mod tests {
                 starting_sequence_number: 100,
                 root_claim,
                 sequence_number: 101,
+                verifier: Address::ZERO,
             },
             ..Default::default()
         });
@@ -5462,6 +8518,7 @@ mod tests {
             proof: proof.clone(),
             fail: false,
             cleared: StdMutex::new(Vec::new()),
+            retried: parking_lot::Mutex::default(),
             cached: StdMutex::new(None),
             generations: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -5497,7 +8554,7 @@ mod tests {
         drop(calls);
         assert_eq!(engine.generations.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(
-            *actions.calls.lock().unwrap(),
+            *actions.calls.lock(),
             vec![
                 ActionCall::Prove { game: game.address, proof: proof.clone() },
                 ActionCall::Prove { game: game.address, proof },
@@ -5507,10 +8564,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proof_failure_and_post_proof_skip_do_not_submit() {
+    async fn proof_generation_errors_and_proven_or_resolved_games_skip_submission() {
         for (fail, status) in [
             (true, ProposalStatus::Unchallenged),
             (false, ProposalStatus::UnchallengedAndValidProofProvided),
+            (false, ProposalStatus::ChallengedAndValidProofProvided),
+            (false, ProposalStatus::Resolved),
         ] {
             let starting_root = B256::repeat_byte(0x11);
             let root_claim = B256::repeat_byte(0x22);
@@ -5536,6 +8595,7 @@ mod tests {
                 proof: vec![0xaa],
                 fail,
                 cleared: StdMutex::new(Vec::new()),
+                retried: parking_lot::Mutex::default(),
                 cached: StdMutex::new(None),
                 generations: std::sync::atomic::AtomicUsize::new(0),
             });
@@ -5555,7 +8615,7 @@ mod tests {
 
             let result = proposer.prove_game(game.address).await;
             assert_eq!(result.is_err(), fail);
-            assert!(actions.calls.lock().unwrap().is_empty());
+            assert!(actions.calls.lock().is_empty());
             let expected_clears = if fail { Vec::new() } else { vec![game.address] };
             assert_eq!(*engine.cleared.lock().unwrap(), expected_clears);
         }
@@ -5569,6 +8629,8 @@ mod tests {
             let root = B256::repeat_byte(0x11);
             let mut proposer = test_proposer().await;
             proposer.l1_view = Arc::new(RecordingL1View::default());
+            // Dispatch rechecks the registration; the default fake registers prestate zero.
+            proposer.prestates.insert_for_tests(B256::ZERO, PrestatePrograms::stub(1)).await;
             proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
                 horizon: ProposalHorizon { safe_timestamp: 100, finalized_timestamp: 100 },
                 roots: vec![(100, super_root_at_timestamp(100, root, 12, 11))],
@@ -5578,21 +8640,104 @@ mod tests {
                 ..Default::default()
             });
 
-            assert!(proposer.handle_game_creation(100, u32::MAX).await.is_err());
+            let error = proposer.handle_game_creation(100, u32::MAX).await.unwrap_err();
+            assert_eq!(error.is_revert(), !should_retain);
             assert_eq!(proposer.in_flight_creation.lock().await.is_some(), should_retain);
         }
     }
 
+    /// Pins that a create already mined when the pool reads as drained is adopted.
     #[tokio::test]
-    async fn proof_pre_submit_claim_failure_is_fatal_and_stops_later_reads() {
+    async fn create_mined_as_the_pool_drains_is_adopted() {
+        let game = Address::repeat_byte(0x88);
+        let mut proposer = test_proposer().await;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            game_by_uuid_after_pool_read: Some(game),
+            game_creator: Some(TEST_SIGNER),
+            ..Default::default()
+        });
+        *proposer.in_flight_creation.lock().await = Some(InFlightCreation {
+            root_claim: B256::repeat_byte(0x11),
+            extra_data: vec![0x22],
+            sequence_number: 100,
+            parent_game_index: u32::MAX,
+        });
+
+        proposer.resolve_in_flight_creation().await.unwrap();
+
+        let guard = proposer.creation_guard.lock().await.clone();
+        assert_eq!(guard.map(|guard| (guard.address, guard.sequence_number)), Some((game, 100)));
+        assert!(proposer.in_flight_creation.lock().await.is_none());
+    }
+
+    /// Pins that the pool is read first, and that a failed read bubbles and keeps the record.
+    #[tokio::test]
+    async fn failed_pool_read_keeps_the_in_flight_record() {
+        let mut proposer = test_proposer().await;
+        let view = Arc::new(RecordingL1View { fail_on: Some("nonce_state"), ..Default::default() });
+        proposer.l1_view = view.clone();
+        *proposer.in_flight_creation.lock().await = Some(InFlightCreation {
+            root_claim: B256::repeat_byte(0x11),
+            extra_data: vec![0x22],
+            sequence_number: 100,
+            parent_game_index: u32::MAX,
+        });
+
+        assert!(proposer.resolve_in_flight_creation().await.is_err());
+        assert!(proposer.in_flight_creation.lock().await.is_some());
+        assert_eq!(view.calls(), vec!["nonce_state"]);
+    }
+
+    #[tokio::test]
+    async fn proof_submission_allows_deadline_equality_but_rejects_expiry() {
+        for (deadline, expected) in
+            [(999, ActionEligibility::Ineligible), (1_000, ActionEligibility::Eligible)]
+        {
+            let mut proposer = test_proposer().await;
+            proposer.l1_view = Arc::new(RecordingL1View {
+                game_claim: GameClaim {
+                    status: ProposalStatus::Unchallenged as u8,
+                    deadline,
+                    parent_index: u32::MAX,
+                },
+                latest_l1_timestamp: 1_000,
+                ..Default::default()
+            });
+            let game = game_with(1, u32::MAX, 100);
+            proposer.state.write().await.games.insert(game.index, game.clone());
+
+            assert_eq!(proposer.pre_submit_checks(game.address).await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_submission_rejects_blacklisted_or_retired_games() {
+        for proof_standing in [
+            GameStanding { blacklisted: true, retired: false },
+            GameStanding { blacklisted: false, retired: true },
+        ] {
+            let mut proposer = test_proposer().await;
+            proposer.l1_view = Arc::new(RecordingL1View { proof_standing, ..Default::default() });
+            let game = game_with(1, u32::MAX, 100);
+            proposer.state.write().await.games.insert(game.index, game.clone());
+
+            assert_eq!(
+                proposer.pre_submit_checks(game.address).await.unwrap(),
+                ActionEligibility::Ineligible
+            );
+            assert!(proposer.state.read().await.games[&game.index].disallowed);
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_submission_propagates_claim_read_errors() {
         let view = Arc::new(RecordingL1View { fail_on: Some("game_claim"), ..Default::default() });
         let mut proposer = test_proposer().await;
-        proposer.l1_view = view.clone();
+        proposer.l1_view = view;
         let game = game_with(1, u32::MAX, 100);
         proposer.state.write().await.games.insert(game.index, game.clone());
 
         assert!(proposer.pre_submit_checks(game.address).await.is_err());
-        assert_eq!(view.block_calls(), vec![("game_claim", BlockId::latest())]);
     }
 
     #[tokio::test]
@@ -5626,20 +8771,44 @@ mod tests {
     fn claim_preflight_degradation_preserves_submit_and_skip_decisions() {
         let withdrawal = WithdrawalState { amount: U256::from(1), timestamp: U256::from(2) };
         let credit_error = ClaimPreflight {
+            bond_distribution_mode: Ok(BondDistributionMode::Normal),
             credit: Err(anyhow::anyhow!("credit unavailable")),
+            refund_mode_credit: Ok(U256::ZERO),
             withdrawal: Ok(withdrawal),
         };
-        assert_eq!(classify_claim_preflight(&credit_error), ClaimPreflightDecision::Submit);
+        assert_eq!(classify_claim_preflight(&credit_error, false), ClaimPreflightDecision::Submit);
         let done = ClaimPreflight {
+            bond_distribution_mode: Ok(BondDistributionMode::Normal),
             credit: Ok(U256::ZERO),
+            refund_mode_credit: Ok(U256::ZERO),
             withdrawal: Ok(WithdrawalState { amount: U256::ZERO, timestamp: U256::ZERO }),
         };
-        assert_eq!(classify_claim_preflight(&done), ClaimPreflightDecision::AlreadyClaimed);
-        let payout = ClaimPreflight { credit: Ok(U256::ZERO), withdrawal: Ok(withdrawal) };
+        assert_eq!(classify_claim_preflight(&done, false), ClaimPreflightDecision::AlreadyClaimed);
+        let payout = ClaimPreflight {
+            bond_distribution_mode: Ok(BondDistributionMode::Normal),
+            credit: Ok(U256::ZERO),
+            refund_mode_credit: Ok(U256::ZERO),
+            withdrawal: Ok(withdrawal),
+        };
         assert_eq!(
-            classify_claim_preflight(&payout),
+            classify_claim_preflight(&payout, false),
             ClaimPreflightDecision::AwaitMaturity { withdrawal_timestamp: U256::from(2) }
         );
+        let refund = ClaimPreflight {
+            bond_distribution_mode: Ok(BondDistributionMode::Undecided),
+            credit: Ok(U256::ZERO),
+            refund_mode_credit: Ok(U256::from(2)),
+            withdrawal: Ok(WithdrawalState { amount: U256::ZERO, timestamp: U256::ZERO }),
+        };
+        assert_eq!(classify_claim_preflight(&refund, true), ClaimPreflightDecision::Submit);
+        // Nothing owed on an open game: claimCredit still closes it instead of reverting.
+        let open = ClaimPreflight {
+            bond_distribution_mode: Ok(BondDistributionMode::Undecided),
+            credit: Ok(U256::ZERO),
+            refund_mode_credit: Ok(U256::ZERO),
+            withdrawal: Ok(WithdrawalState { amount: U256::ZERO, timestamp: U256::ZERO }),
+        };
+        assert_eq!(classify_claim_preflight(&open, false), ClaimPreflightDecision::Close);
     }
 
     mod ownership {
@@ -5647,34 +8816,19 @@ mod tests {
 
         use super::*;
 
-        #[test]
-        fn rotation_keeps_old_prestate_games_owned() {
-            // Defense, resolution, and claim ownership persists while the
-            // old prestate artifacts remain published, regardless of creator.
-            let old_prestate = B256::left_padding_from(&[0xde, 0xad]);
-            let mut game = game_with(1, u32::MAX, 100);
-            game.creator = Address::left_padding_from(&[0xbb]);
-            game.absolute_prestate = old_prestate;
-            let known = HashSet::from([old_prestate, B256::left_padding_from(&[0x01])]);
-            assert!(game.is_owned(&known));
-        }
-
-        #[test]
-        fn unknown_prestate_is_not_owned_even_for_own_creations() {
-            // A signer-created game without loadable prestate artifacts is not
-            // owned for defense, resolution, or claims.
-            let us = Address::left_padding_from(&[0xaa]);
-            let mut game = game_with(1, u32::MAX, 100);
-            game.creator = us;
-            game.absolute_prestate = B256::left_padding_from(&[0xde, 0xad]);
-            assert!(!game.is_owned(&HashSet::new()));
+        #[tokio::test]
+        async fn owned_creators_always_include_the_signer() {
+            let listed = [Address::left_padding_from(&[0xbb]), Address::left_padding_from(&[0xcc])];
+            assert_eq!(*test_proposer().await.owned_creators, HashSet::from([TEST_SIGNER]));
+            let config = ProposerConfig { owned_creators: listed.to_vec(), ..test_config() };
+            assert_eq!(
+                *test_proposer_with(config).await.owned_creators,
+                HashSet::from([TEST_SIGNER, listed[0], listed[1]])
+            );
         }
     }
 
     mod defense {
-
-        use std::sync::atomic::Ordering;
-
         use alloy_primitives::Bytes;
         use alloy_sol_types::SolValue;
 
@@ -5714,7 +8868,7 @@ mod tests {
                 ..Default::default()
             };
 
-            let candidates = state.challenged_candidates();
+            let candidates = state.challenged_candidates(&HashSet::from([TEST_SIGNER]));
             // Deadline-ascending: the game closest to expiry first.
             assert_eq!(
                 candidates.iter().map(|(index, ..)| *index).collect::<Vec<_>>(),
@@ -5745,16 +8899,30 @@ mod tests {
             let game_address = Address::left_padding_from(&[0x11]);
             let registry_address = Address::left_padding_from(&[0x22]);
 
-            assert!(view.game_standing(game_address, registry_address).await.unwrap().disallowed());
+            assert!(
+                view.game_standing(game_address, registry_address, BlockId::latest())
+                    .await
+                    .unwrap()
+                    .disallowed()
+            );
 
             asserter.push_success(&no);
             asserter.push_success(&yes);
-            assert!(view.game_standing(game_address, registry_address).await.unwrap().disallowed());
+            assert!(
+                view.game_standing(game_address, registry_address, BlockId::latest())
+                    .await
+                    .unwrap()
+                    .disallowed()
+            );
 
             asserter.push_success(&no);
             asserter.push_success(&no);
             assert!(
-                !view.game_standing(game_address, registry_address).await.unwrap().disallowed()
+                !view
+                    .game_standing(game_address, registry_address, BlockId::latest())
+                    .await
+                    .unwrap()
+                    .disallowed()
             );
         }
 
@@ -5787,10 +8955,8 @@ mod tests {
                     .map(|game| (game.index, game))
                     .collect();
             }
-            proposer
-                .last_created_game_l2_sequence_number
-                .store(child.l2_sequence_number, Ordering::Relaxed);
-            *proposer.last_created_game_address.lock().await = child.address;
+            *proposer.creation_guard.lock().await =
+                guard_at(child.address, child.l2_sequence_number);
 
             let result = Err(anyhow::Error::new(GameUnprovable("trusted mismatch".into())));
             proposer.handle_game_proving_result(root.index, root.address, result).await.unwrap();
@@ -5798,12 +8964,11 @@ mod tests {
             assert!(proposer.undefendable.lock().await.contains(&root.address));
             let state = proposer.state.read().await;
             assert_eq!(state.invalid_games, HashSet::from([root.index, child.index]));
-            assert!(!state.games.contains_key(&root.index));
-            assert!(!state.games.contains_key(&child.index));
-            assert!(state.games.contains_key(&sibling.index));
+            assert_eq!(state.games.len(), 3);
+            assert!(!state.ancestry_eligible(&child));
+            assert!(state.ancestry_eligible(&sibling));
             drop(state);
-            assert_eq!(proposer.last_created_game_l2_sequence_number.load(Ordering::Relaxed), 0);
-            assert_eq!(*proposer.last_created_game_address.lock().await, Address::ZERO);
+            assert!(proposer.creation_guard.lock().await.is_none());
             let cleared =
                 proof_engine.cleared.lock().unwrap().iter().copied().collect::<HashSet<_>>();
             assert_eq!(cleared, HashSet::from([root.address, child.address]));
@@ -5912,11 +9077,14 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn pre_submit_checks_skip_evicted_games() {
+        async fn proof_submission_rejects_evicted_games() {
             let proposer = test_proposer().await;
             // A game evicted after a parent loss is never submitted.
             let evicted = Address::left_padding_from(&[0xee]);
-            assert!(!proposer.pre_submit_checks(evicted).await.unwrap());
+            assert_eq!(
+                proposer.pre_submit_checks(evicted).await.unwrap(),
+                ActionEligibility::Ineligible
+            );
         }
 
         #[test]
@@ -5960,6 +9128,38 @@ mod tests {
             assert!(plan_defenses(&proposer).await.unwrap().is_empty());
         }
 
+        /// Defense and its deadline gauge cover a listed creator's game, even with an unknown
+        /// prestate, and skip a foreign one.
+        #[tokio::test]
+        async fn defense_and_its_deadline_gauge_skip_foreign_games() {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let listed = Address::repeat_byte(0x5a);
+            let config = ProposerConfig { owned_creators: vec![listed], ..test_config() };
+            let proposer = test_proposer_with(config).await;
+            let mut listed_game = game_with(1, u32::MAX, 100);
+            listed_game.creator = listed;
+            listed_game.proposal_status = ProposalStatus::Challenged;
+            listed_game.deadline = 1_500;
+            let mut foreign_game = game_with(2, u32::MAX, 200);
+            foreign_game.creator = Address::repeat_byte(0xbb);
+            foreign_game.proposal_status = ProposalStatus::Challenged;
+            foreign_game.deadline = 1_100;
+            for game in [listed_game, foreign_game] {
+                proposer.state.write().await.games.insert(game.index, game);
+            }
+
+            assert!(plan_defenses(&proposer).await.unwrap().is_empty());
+            proposer.record_deadline_metrics(1_000, &[U256::from(1), U256::from(2)], true).await;
+
+            let scrape = recorder.handle().render();
+            assert!(scrape.contains("op_zk_proposer_unknown_prestate_challenged 1"), "{scrape}");
+            assert!(
+                scrape.contains("op_zk_proposer_defense_deadline_remaining_seconds 500"),
+                "{scrape}"
+            );
+        }
+
         #[tokio::test]
         async fn defense_planning_skips_blacklisted_games() {
             let asserter = Asserter::new();
@@ -5967,13 +9167,7 @@ mod tests {
             let proposer = test_proposer_with_provider(provider).await;
             proposer.max_prove_duration.set(7200).unwrap();
             let prestate = B256::left_padding_from(&[0x77]);
-            proposer
-                .prestates
-                .insert_for_tests(
-                    prestate,
-                    PrestatePrograms { aggregation_elf: vec![1], range_elf: vec![1] },
-                )
-                .await;
+            proposer.prestates.insert_for_tests(prestate, PrestatePrograms::stub(1)).await;
             let mut game = game_with(1, u32::MAX, 100);
             game.proposal_status = ProposalStatus::Challenged;
             game.deadline = u64::MAX;
@@ -6012,6 +9206,7 @@ mod tests {
                     PrestatePrograms {
                         aggregation_elf: b"not an elf".to_vec(),
                         range_elf: b"not an elf".to_vec(),
+                        log_commitment_elf: b"not an elf".to_vec(),
                     },
                 )
                 .await;
@@ -6041,31 +9236,19 @@ mod tests {
             let proposer = test_proposer().await;
             let old = B256::left_padding_from(&[0x0a]);
             let new = B256::left_padding_from(&[0x0b]);
-            proposer
-                .prestates
-                .insert_for_tests(
-                    old,
-                    PrestatePrograms { aggregation_elf: vec![1], range_elf: vec![1] },
-                )
-                .await;
+            proposer.prestates.insert_for_tests(old, PrestatePrograms::stub(1)).await;
 
             // Old prestate: usable (mock mode never initializes keys).
             assert!(proposer.prestate_usable_for_creation(old).await);
             // Rotated-in prestate with unpublished artifacts: creation
             // pauses...
             assert!(!proposer.prestate_usable_for_creation(new).await);
-            // ...while the old prestate stays in the owned set, so existing
-            // games keep being defended, resolved, and claimed.
+            // ...while the old prestate stays known, so existing games on it
+            // keep being defended and resolved.
             assert!(proposer.prestates.known_prestates().await.contains(&old));
 
             // Operator publishes the new artifacts: creation resumes.
-            proposer
-                .prestates
-                .insert_for_tests(
-                    new,
-                    PrestatePrograms { aggregation_elf: vec![2], range_elf: vec![2] },
-                )
-                .await;
+            proposer.prestates.insert_for_tests(new, PrestatePrograms::stub(2)).await;
             assert!(proposer.prestate_usable_for_creation(new).await);
         }
     }
@@ -6085,13 +9268,7 @@ mod tests {
         async fn insert_prestate(proposer: &Proposer, prestate: B256) {
             proposer
                 .prestates
-                .insert_for_tests(
-                    prestate,
-                    crate::config::PrestatePrograms {
-                        aggregation_elf: vec![1],
-                        range_elf: vec![1],
-                    },
-                )
+                .insert_for_tests(prestate, crate::config::PrestatePrograms::stub(1))
                 .await;
         }
 
@@ -6100,7 +9277,9 @@ mod tests {
         ) -> (anyhow::Result<(bool, u64, u32)>, Vec<OperationSummary>) {
             let mut planned = Vec::new();
             let mut active = active_task_keys(proposer).await;
-            let decision = proposer.plan_game_creation_decision(&mut planned, &mut active).await;
+            let decision = proposer
+                .plan_game_creation_decision(&mut planned, &mut active, AncestryDecision::Allowed)
+                .await;
             (decision, planned)
         }
 
@@ -6126,7 +9305,7 @@ mod tests {
                 ..Default::default()
             };
 
-            let candidates = state.fast_finality_candidates();
+            let candidates = state.fast_finality_candidates(TEST_SIGNER);
             // Deadline-ascending: the game closest to its challenge deadline first.
             assert_eq!(
                 candidates.iter().map(|(index, ..)| *index).collect::<Vec<_>>(),
@@ -6367,8 +9546,11 @@ mod tests {
         use alloy_primitives::B256;
         use alloy_transport_http::reqwest::Url;
 
-        use super::super::{PrestateCache, PrestateKeyError};
-        use crate::config::{PrestatePrograms, ProofProviderKind};
+        use super::super::{PrestateCache, PrestateKeyError, pinned_vkey_occurrences};
+        use crate::config::{
+            AGGREGATION_ARTIFACT_SUFFIX, LOG_COMMITMENT_ARTIFACT_SUFFIX, PrestatePrograms,
+            ProofProviderKind, RANGE_ARTIFACT_SUFFIX,
+        };
 
         const HASH_A: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";
 
@@ -6384,7 +9566,9 @@ mod tests {
         }
 
         fn write_artifacts_with(dir: &std::path::Path, contents: &[u8]) {
-            for s in [".agg.bin.gz", ".range.bin.gz"] {
+            for s in
+                [AGGREGATION_ARTIFACT_SUFFIX, RANGE_ARTIFACT_SUFFIX, LOG_COMMITMENT_ARTIFACT_SUFFIX]
+            {
                 let mut gz =
                     flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
                 std::io::Write::write_all(&mut gz, contents).unwrap();
@@ -6403,6 +9587,7 @@ mod tests {
             let programs = cache.programs(hash).await.expect("cached");
             assert_eq!(programs.aggregation_elf, b"elf");
             assert_eq!(programs.range_elf, b"elf");
+            assert_eq!(programs.log_commitment_elf, b"elf");
 
             // Cache hit: succeeds even if the directory disappears.
             std::fs::remove_dir_all(&dir).unwrap();
@@ -6468,12 +9653,7 @@ mod tests {
         async fn proof_keys_unavailable_in_mock_mode() {
             let cache = PrestateCache::new(Url::parse("file:///nonexistent").unwrap());
             let hash: B256 = HASH_A.parse().unwrap();
-            cache
-                .insert_for_tests(
-                    hash,
-                    PrestatePrograms { aggregation_elf: vec![1], range_elf: vec![1] },
-                )
-                .await;
+            cache.insert_for_tests(hash, PrestatePrograms::stub(1)).await;
             let err = cache.proof_keys(hash, ProofProviderKind::Mock).await.unwrap_err();
             assert!(err.to_string().contains("mock mode"), "unexpected error: {err}");
         }
@@ -6492,6 +9672,7 @@ mod tests {
                     PrestatePrograms {
                         aggregation_elf: b"not an elf".to_vec(),
                         range_elf: b"not an elf".to_vec(),
+                        log_commitment_elf: b"not an elf".to_vec(),
                     },
                 )
                 .await;
@@ -6510,15 +9691,9 @@ mod tests {
             assert_eq!(again.to_string(), verdict);
         }
 
-        /// With `KONA_SP1_ELF_DIR` set, verifies the built aggregation vkey
-        /// against the canonical prestate in `vkeys.toml`. Skipped when the
-        /// environment variable is absent.
-        #[tokio::test]
-        async fn real_elf_agg_vkey_matches_vkeys_toml_prestate() {
-            let Ok(elf_dir) = std::env::var("KONA_SP1_ELF_DIR") else {
-                return;
-            };
-            let dir = std::path::PathBuf::from(&elf_dir);
+        /// The built ELFs and their prestate, when `KONA_SP1_ELF_DIR` is set.
+        fn real_elfs() -> Option<(B256, PrestatePrograms)> {
+            let dir = std::path::PathBuf::from(std::env::var("KONA_SP1_ELF_DIR").ok()?);
             let manifest = std::fs::read_to_string(dir.join("vkeys.toml")).unwrap();
             let prestate: B256 = manifest
                 .lines()
@@ -6527,21 +9702,81 @@ mod tests {
                 .expect("vkeys.toml lacks a super-aggregation entry")
                 .parse()
                 .unwrap();
+            let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+            Some((
+                prestate,
+                PrestatePrograms {
+                    aggregation_elf: read("super-aggregation-elf"),
+                    range_elf: read("super-range-elf"),
+                    log_commitment_elf: read("log-commitment-elf"),
+                },
+            ))
+        }
 
+        async fn cache_with(prestate: B256, programs: PrestatePrograms) -> PrestateCache {
             let cache = PrestateCache::new(Url::parse("file:///nonexistent").unwrap());
+            cache.insert_for_tests(prestate, programs).await;
             cache
-                .insert_for_tests(
-                    prestate,
-                    PrestatePrograms {
-                        aggregation_elf: std::fs::read(dir.join("super-aggregation-elf")).unwrap(),
-                        range_elf: std::fs::read(dir.join("super-range-elf")).unwrap(),
-                    },
-                )
-                .await;
-            cache.proof_keys(prestate, ProofProviderKind::Network).await.expect(
-                "real aggregation vkey must match the vkeys.toml prestate (bytes32 encoding)",
-            );
+        }
+
+        /// Pins the built ELFs to the `vkeys.toml` prestate and to each other's vkeys.
+        #[tokio::test]
+        async fn real_elf_pins_log_and_range_vkeys() {
+            let Some((prestate, programs)) = real_elfs() else { return };
+            let cache = cache_with(prestate, programs).await;
+            cache
+                .proof_keys(prestate, ProofProviderKind::Network)
+                .await
+                .expect("built ELFs must hash to the vkeys.toml prestate and pin each other");
             assert!(cache.known_prestates().await.contains(&prestate));
+        }
+
+        /// Pins the poison of a prestate whose ELF does not hold the next program's vkey.
+        #[tokio::test]
+        async fn real_elf_pinned_vkey_mismatch_poisons_prestate() {
+            let Some((prestate, programs)) = real_elfs() else { return };
+            let cases = [
+                (
+                    "super-range",
+                    PrestatePrograms {
+                        log_commitment_elf: programs.aggregation_elf.clone(),
+                        ..programs.clone()
+                    },
+                ),
+                (
+                    "super-aggregation",
+                    PrestatePrograms {
+                        range_elf: programs.log_commitment_elf.clone(),
+                        ..programs.clone()
+                    },
+                ),
+            ];
+            for (pinning, programs) in cases {
+                let cache = cache_with(prestate, programs).await;
+                let err = cache.proof_keys(prestate, ProofProviderKind::Network).await.unwrap_err();
+                assert!(
+                    matches!(
+                        err.downcast_ref::<PrestateKeyError>(),
+                        Some(PrestateKeyError::PinnedVkeyMismatch { program, occurrences: 0, .. })
+                            if *program == pinning
+                    ),
+                    "{err}"
+                );
+                assert!(!cache.known_prestates().await.contains(&prestate));
+            }
+        }
+
+        /// Pins the embedded form of a vkey: its words in little-endian order.
+        #[test]
+        fn pinned_vkey_occurrences_counts_little_endian_words() {
+            let vkey: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 0x0a0b_0c0d];
+            let embedded: Vec<u8> = vkey.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let big_endian: Vec<u8> = vkey.iter().flat_map(|word| word.to_be_bytes()).collect();
+            let elf = |parts: &[&[u8]]| parts.concat();
+            assert_eq!(pinned_vkey_occurrences(&elf(&[b"head", &embedded, b"tail"]), &vkey), 1);
+            assert_eq!(pinned_vkey_occurrences(&elf(&[&embedded, b"x", &embedded]), &vkey), 2);
+            assert_eq!(pinned_vkey_occurrences(&elf(&[b"head", &big_endian]), &vkey), 0);
+            assert_eq!(pinned_vkey_occurrences(&embedded[1..], &vkey), 0);
         }
 
         /// A poisoned prestate must close the creation gate (never bond a
@@ -6581,7 +9816,141 @@ mod tests {
     }
 
     #[test]
-    fn invalidating_game_remembers_entire_cached_subtree() {
+    fn ancestry_eligibility_stops_at_the_registered_anchor() {
+        let disallowed_game = Game { disallowed: true, ..game_with(1, u32::MAX, 100) };
+
+        let disallowed_ancestor = Game { disallowed: true, ..game_with(10, u32::MAX, 100) };
+        let descendant = game_with(11, 10, 200);
+
+        let old_disallowed_ancestor = Game { disallowed: true, ..game_with(20, u32::MAX, 100) };
+        let anchor = game_with(21, 20, 200);
+        let restored_descendant = game_with(22, 21, 300);
+
+        let invalid_ancestor = game_with(30, u32::MAX, 100);
+        let invalid_descendant = game_with(31, 30, 200);
+        let mut invalid_state =
+            state(vec![invalid_ancestor.clone(), invalid_descendant.clone()], None);
+        invalid_state.invalid_games.insert(invalid_ancestor.index);
+
+        let missing_parent = game_with(40, 39, 200);
+        let rooted = game_with(50, u32::MAX, 100);
+        let cases = vec![
+            (
+                "disallowed game",
+                state(vec![disallowed_game.clone()], None),
+                disallowed_game.index,
+                false,
+            ),
+            (
+                "disallowed ancestor",
+                state(vec![disallowed_ancestor, descendant.clone()], None),
+                descendant.index,
+                false,
+            ),
+            (
+                "registered anchor boundary",
+                state(
+                    vec![old_disallowed_ancestor, anchor.clone(), restored_descendant.clone()],
+                    Some(anchor),
+                ),
+                restored_descendant.index,
+                true,
+            ),
+            ("terminally invalid ancestor", invalid_state, invalid_descendant.index, false),
+            (
+                "uncached parent",
+                state(vec![missing_parent.clone()], None),
+                missing_parent.index,
+                true,
+            ),
+            ("rooted chain", state(vec![rooted.clone()], None), rooted.index, true),
+        ];
+
+        for (name, state, index, expected) in cases {
+            let game = state.games.get(&index).expect("test game must be cached");
+            assert_eq!(state.ancestry_eligible(game), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn pending_parent_blocks_cached_descendant() {
+        let pending_parent = game_with(40, u32::MAX, 100);
+        let descendant = game_with(41, 40, 200);
+        let mut state = state(vec![descendant.clone()], None);
+        state.pending_games.insert(pending_parent.index, CompactGameSummary::from(&pending_parent));
+
+        assert!(!state.ancestry_eligible(&descendant));
+        assert!(state.eligibility_chain(descendant.index).is_none());
+    }
+
+    #[tokio::test]
+    async fn latest_ancestry_recheck_defers_when_registered_anchor_changes() {
+        let cached_anchor = game_with(1, u32::MAX, 100);
+        let candidate = game_with(2, 1, 200);
+        let mut proposer = test_proposer().await;
+        proposer.l1_view = Arc::new(RecordingL1View {
+            anchor_game: Address::repeat_byte(0xaa),
+            ..Default::default()
+        });
+        *proposer.state.write().await =
+            state(vec![cached_anchor.clone(), candidate.clone()], Some(cached_anchor));
+
+        assert_eq!(
+            proposer
+                .latest_ancestry_eligibility(candidate.index, candidate.address, false)
+                .await
+                .unwrap(),
+            ActionEligibility::Deferred
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_challenger_wins_does_not_permanently_invalidate_ancestry() {
+        let game = game_with(1, u32::MAX, 100);
+        let mut proposer = test_proposer().await;
+        *proposer.state.write().await = state(vec![game.clone()], None);
+        proposer.l1_view = Arc::new(RecordingL1View {
+            game_status: GameStatus::ChallengerWins as u8,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            proposer.latest_ancestry_eligibility(game.index, game.address, false).await.unwrap(),
+            ActionEligibility::Deferred
+        );
+
+        proposer.l1_view = Arc::new(RecordingL1View::default());
+        assert_eq!(
+            proposer.latest_ancestry_eligibility(game.index, game.address, false).await.unwrap(),
+            ActionEligibility::Eligible
+        );
+    }
+
+    #[test]
+    fn non_decreasing_ancestry_fails_closed() {
+        let ancestor = game_with(60, 61, 100);
+        let descendant = game_with(61, 60, 200);
+        let state = state(vec![ancestor, descendant.clone()], None);
+
+        assert!(!state.ancestry_eligible(&descendant));
+        assert!(state.eligibility_chain(descendant.index).is_none());
+    }
+
+    #[test]
+    fn games_ahead_of_the_anchor_remain_available_as_ancestry() {
+        let anchor = game_with(1, u32::MAX, 100);
+        let ahead = game_with(2, u32::MAX, 101);
+        let level = game_with(3, u32::MAX, 100);
+        let pending = HashSet::new();
+        let anchored = state(vec![anchor.clone(), ahead.clone(), level.clone()], Some(anchor));
+
+        assert!(anchored.has_ancestry_dependent(ahead.index, &pending));
+        assert!(!anchored.has_ancestry_dependent(level.index, &pending));
+        assert!(state(vec![level.clone()], None).has_ancestry_dependent(level.index, &pending));
+    }
+
+    #[test]
+    fn invalidating_game_tombstones_cached_subtree_without_evicting_it() {
         let mut s = state(
             vec![
                 game_with(0, u32::MAX, 100),
@@ -6592,17 +9961,41 @@ mod tests {
             None,
         );
 
-        let removed = s.invalidate_subtree(U256::from(1)).into_iter().collect::<HashSet<_>>();
+        let blocked = s.invalidate_subtree(U256::from(1)).into_iter().collect::<HashSet<_>>();
 
         assert_eq!(s.invalid_games, HashSet::from([U256::from(1), U256::from(2)]));
-        assert!(s.games.contains_key(&U256::from(0)));
-        assert!(s.games.contains_key(&U256::from(3)));
-        assert!(!s.games.contains_key(&U256::from(1)));
-        assert!(!s.games.contains_key(&U256::from(2)));
+        assert_eq!(s.games.len(), 4);
         assert_eq!(
-            removed,
+            blocked,
             HashSet::from([Address::left_padding_from(&[1]), Address::left_padding_from(&[2]),])
         );
+    }
+
+    #[test]
+    fn invalidating_old_ancestor_preserves_registered_anchor_subtree() {
+        let root = game_with(1, 0, 200);
+        let anchor = game_with(2, 1, 300);
+        let child = game_with(3, 2, 400);
+        let sibling = game_with(4, 1, 350);
+        let mut s = state(
+            vec![
+                game_with(0, u32::MAX, 100),
+                root.clone(),
+                anchor.clone(),
+                child.clone(),
+                sibling.clone(),
+            ],
+            Some(anchor.clone()),
+        );
+
+        let blocked = s.invalidate_subtree(root.index).into_iter().collect::<HashSet<_>>();
+
+        assert!(s.invalid_games.contains(&root.index));
+        assert!(s.invalid_games.contains(&sibling.index));
+        assert!(!s.invalid_games.contains(&anchor.index));
+        assert!(!s.invalid_games.contains(&child.index));
+        assert_eq!(s.games.len(), 5);
+        assert_eq!(blocked, HashSet::from([root.address, sibling.address]));
     }
 
     #[test]
@@ -6628,13 +10021,82 @@ mod tests {
         );
     }
 
+    /// Pins which foreign games a restart re-adopts: every foreign ancestor of an owned game, a
+    /// listed creator's included, up to an owned-creator game, the anchor, or a settled game at
+    /// or below it. An in-progress copy below an anchor on another branch stays adopted, since
+    /// our child on it still needs it to win.
+    #[test]
+    fn refresh_adoptions_re_adopts_foreign_ancestors_of_owned_games() {
+        let foreign = Address::repeat_byte(0xbb);
+        let listed = Address::repeat_byte(0x5a);
+        let copy = |index, parent, seq| Game { creator: foreign, ..game_with(index, parent, seq) };
+        let anchor = Game { status: GameStatus::DefenderWins, ..copy(0, u32::MAX, 100) };
+        let (copy_a, copy_b, copy_c) = (copy(1, 0, 200), copy(2, 1, 300), copy(4, 3, 500));
+        let off_branch = copy(6, u32::MAX, 50);
+        let settled = Game { status: GameStatus::DefenderWins, ..copy(8, u32::MAX, 60) };
+        let mut s = state(
+            vec![
+                anchor.clone(),
+                copy_a.clone(),
+                copy_b.clone(),
+                Game { creator: listed, ..game_with(3, 2, 400) },
+                copy_c.clone(),
+                game_with(5, 4, 600),
+                off_branch.clone(),
+                game_with(7, 6, 150),
+                settled,
+                game_with(9, 8, 160),
+            ],
+            Some(anchor),
+        );
+        // The guard's adopted game may not be cached yet under a lagging pin; it survives.
+        let (guarded, uncached) = (Address::repeat_byte(0x88), Address::repeat_byte(0x99));
+        s.adopted.extend([guarded, uncached]);
+
+        s.refresh_adoptions(&HashSet::from([TEST_SIGNER, listed]), guarded);
+
+        assert_eq!(
+            s.adopted,
+            HashSet::from([
+                copy_a.address,
+                copy_b.address,
+                copy_c.address,
+                off_branch.address,
+                guarded
+            ])
+        );
+    }
+
+    /// A pending parent does not block a game that has itself won, since nothing below it can
+    /// make it lose; it still blocks one that has not.
+    #[test]
+    fn pending_parent_blocks_only_a_game_that_has_not_won() {
+        let parent = game_with(6, u32::MAX, 200);
+        let mut s = state(Vec::new(), None);
+        s.pending_games.insert(parent.index, CompactGameSummary::from(&parent));
+        let mut tip = game_with(7, 6, 300);
+        assert!(!s.ancestry_eligible(&tip));
+        tip.status = GameStatus::DefenderWins;
+        assert!(s.ancestry_eligible(&tip));
+    }
+
     mod canonical_head {
         use super::*;
+
+        const FOREIGN: Address = Address::repeat_byte(0xbb);
+
+        fn head(s: &ProposerState) -> Option<U256> {
+            s.select_canonical_head(&HashSet::from([TEST_SIGNER])).map(|game| game.index)
+        }
+
+        fn foreign(game: Game) -> Game {
+            Game { creator: FOREIGN, ..game }
+        }
 
         #[test]
         fn no_anchor_selects_highest_sequence_game() {
             let s = state(vec![game_with(0, u32::MAX, 100), game_with(1, 0, 200)], None);
-            assert_eq!(s.select_canonical_head().unwrap().index, U256::from(1));
+            assert_eq!(head(&s), Some(U256::from(1)));
         }
 
         #[test]
@@ -6644,7 +10106,7 @@ mod tests {
                 vec![anchor.clone(), game_with(6, 5, 200), game_with(7, 6, 300)],
                 Some(anchor),
             );
-            assert_eq!(s.select_canonical_head().unwrap().index, U256::from(7));
+            assert_eq!(head(&s), Some(U256::from(7)));
         }
 
         #[test]
@@ -6657,7 +10119,7 @@ mod tests {
                 vec![anchor.clone(), game_with(6, u32::MAX, 200), game_with(7, 6, 300)],
                 Some(anchor),
             );
-            assert_eq!(s.select_canonical_head().unwrap().index, U256::from(7));
+            assert_eq!(head(&s), Some(U256::from(7)));
         }
 
         #[test]
@@ -6672,19 +10134,7 @@ mod tests {
                 ],
                 Some(anchor),
             );
-            assert_eq!(s.select_canonical_head().unwrap().index, U256::from(8));
-        }
-
-        #[test]
-        fn earlier_lineage_override_follows_to_tip() {
-            // A chain branching off an earlier lineage than the anchor (parent 2 < anchor parent 4)
-            // must also be followed to its tip.
-            let anchor = game_with(5, 4, 100);
-            let s = state(
-                vec![anchor.clone(), game_with(6, 2, 200), game_with(7, 6, 300)],
-                Some(anchor),
-            );
-            assert_eq!(s.select_canonical_head().unwrap().index, U256::from(7));
+            assert_eq!(head(&s), Some(U256::from(8)));
         }
 
         #[test]
@@ -6703,42 +10153,243 @@ mod tests {
                 ],
                 Some(anchor),
             );
-            assert_eq!(s.select_canonical_head().unwrap().index, U256::from(9));
+            assert_eq!(head(&s), Some(U256::from(9)));
+        }
+
+        #[test]
+        fn foreign_tip_is_ignored() {
+            let anchor = game_with(5, 4, 100);
+            let s = state(
+                vec![anchor.clone(), game_with(6, 5, 200), foreign(game_with(7, 6, 300))],
+                Some(anchor),
+            );
+            assert_eq!(head(&s), Some(U256::from(6)));
+        }
+
+        #[test]
+        fn owned_child_of_a_foreign_non_anchor_parent_is_ignored() {
+            let anchor = game_with(5, 4, 100);
+            let s = state(
+                vec![anchor.clone(), foreign(game_with(6, 5, 200)), game_with(7, 6, 300)],
+                Some(anchor.clone()),
+            );
+            assert_eq!(head(&s), Some(anchor.index));
+        }
+
+        #[test]
+        fn foreign_anchor_with_owned_children_is_selected() {
+            let anchor = foreign(game_with(5, 4, 100));
+            let s = state(vec![anchor.clone(), game_with(6, 5, 200)], Some(anchor.clone()));
+            assert_eq!(head(&s), Some(U256::from(6)));
+            let s = state(vec![anchor.clone()], Some(anchor.clone()));
+            assert_eq!(head(&s), Some(anchor.index));
+        }
+
+        #[test]
+        fn missing_cached_parent_fails_closed() {
+            let anchor = game_with(5, 4, 100);
+            let s = state(vec![anchor.clone(), game_with(7, 6, 300)], Some(anchor.clone()));
+            assert_eq!(head(&s), Some(anchor.index));
+            let s = state(vec![game_with(7, 6, 300)], None);
+            assert_eq!(head(&s), None);
+        }
+
+        #[test]
+        fn owned_won_link_with_an_uncached_parent_ends_the_walk() {
+            let mut won = game_with(6, 5, 200);
+            won.status = GameStatus::DefenderWins;
+            let s = state(vec![won, game_with(7, 6, 300)], None);
+            assert_eq!(head(&s), Some(U256::from(7)));
+        }
+
+        /// The creator check runs before the `DefenderWins` stop, so a foreign won link still
+        /// fails the walk.
+        #[test]
+        fn owned_child_of_a_foreign_won_parent_is_ignored() {
+            let mut parent = foreign(game_with(6, u32::MAX, 200));
+            parent.status = GameStatus::DefenderWins;
+            let s = state(vec![parent, game_with(7, 6, 300)], None);
+            assert_eq!(head(&s), None);
+        }
+
+        #[test]
+        fn listed_creator_links_are_owned() {
+            let listed = Address::repeat_byte(0x5a);
+            let root = Game { creator: listed, ..game_with(6, u32::MAX, 200) };
+            let s = state(vec![root, game_with(7, 6, 300)], None);
+            assert_eq!(head(&s), None);
+            assert_eq!(
+                s.select_canonical_head(&HashSet::from([TEST_SIGNER, listed])).map(|g| g.index),
+                Some(U256::from(7))
+            );
+        }
+    }
+
+    mod creation_guard_release {
+        use super::{super::CreationGuard, *};
+
+        fn guarded() -> CreationGuard {
+            CreationGuard {
+                address: Address::repeat_byte(0x88),
+                sequence_number: 5,
+                root_claim: B256::repeat_byte(0x01),
+                extra_data: vec![0x02],
+            }
+        }
+
+        async fn proposer_with(view: Arc<RecordingL1View>) -> Proposer {
+            let mut proposer = test_proposer().await;
+            proposer.l1_view = view;
+            // The root at the guarded timestamp needs L1 block 11.
+            proposer.superroot_source = Arc::new(ScriptedSuperRootSource {
+                horizon: ProposalHorizon { safe_timestamp: 5, finalized_timestamp: 5 },
+                roots: vec![(5, super_root_at_timestamp(5, B256::ZERO, 12, 11))],
+            });
+            proposer.prestates.insert_for_tests(B256::ZERO, PrestatePrograms::stub(1)).await;
+            *proposer.creation_guard.lock().await = Some(guarded());
+            proposer
+        }
+
+        /// Pins keep, relocate or release for each L1 outcome of an uncached guarded game; a copy
+        /// it follows is adopted, and one whose l1Head predates its root's L1 data is released.
+        #[tokio::test]
+        async fn keeps_relocates_or_releases_by_l1_outcome() {
+            let guarded = guarded();
+            let relocated = Address::repeat_byte(0x99);
+            let copier = Address::repeat_byte(0xbb);
+            let idle = NonceState { pending: 0, latest: 0 };
+            let looked_up = vec!["nonce_state", "game_by_uuid"];
+            let classified =
+                vec!["nonce_state", "game_by_uuid", "game_validity", "game_claim", "game_creator"];
+            let copy_read =
+                [classified.clone(), vec!["proof_inputs", "registered_game_args", "anchor_root"]]
+                    .concat();
+            let copy_checked = [copy_read.clone(), vec!["verifier_hash"]].concat();
+            for (nonce_state, game_by_uuid, game_creator, l1_head, address_after, calls) in [
+                (
+                    NonceState { pending: 1, latest: 0 },
+                    Address::ZERO,
+                    None,
+                    11,
+                    Some(guarded.address),
+                    vec!["nonce_state"],
+                ),
+                // Pending below latest only comes from inconsistent reads.
+                (
+                    NonceState { pending: 0, latest: 1 },
+                    Address::ZERO,
+                    None,
+                    11,
+                    Some(guarded.address),
+                    vec!["nonce_state"],
+                ),
+                (idle, guarded.address, None, 11, Some(guarded.address), looked_up.clone()),
+                (idle, relocated, Some(TEST_SIGNER), 11, Some(relocated), classified.clone()),
+                (idle, relocated, Some(copier), 11, Some(relocated), copy_checked.clone()),
+                (idle, relocated, Some(copier), 10, None, copy_read.clone()),
+                (idle, Address::ZERO, None, 11, None, looked_up.clone()),
+            ] {
+                let view = Arc::new(RecordingL1View {
+                    nonce_state,
+                    game_by_uuid,
+                    game_creator,
+                    proof_inputs: ProofInputs { l1_head_number: l1_head, ..Default::default() },
+                    ..Default::default()
+                });
+                let proposer = proposer_with(view.clone()).await;
+
+                let released = proposer.release_creation_guard_if_dropped().await.unwrap();
+                let guard = proposer.creation_guard.lock().await.clone();
+                assert_eq!(released, address_after.is_none());
+                assert_eq!(guard.as_ref().map(|guard| guard.address), address_after);
+                if let Some(guard) = guard {
+                    assert_eq!(guard.sequence_number, guarded.sequence_number);
+                    assert_eq!(guard.root_claim, guarded.root_claim);
+                    assert_eq!(guard.extra_data, guarded.extra_data);
+                }
+                assert_eq!(
+                    proposer.state.read().await.adopted.contains(&relocated),
+                    game_creator == Some(copier) && !released
+                );
+                assert_eq!(view.calls(), calls);
+            }
+        }
+
+        /// Pins that a guarded game in the cache or the pending set keeps the guard with no L1
+        /// read.
+        #[tokio::test]
+        async fn tracked_game_keeps_the_guard_without_l1_reads() {
+            for pending in [false, true] {
+                let view = Arc::new(RecordingL1View::default());
+                let proposer = proposer_with(view.clone()).await;
+                let game = Game { address: guarded().address, ..game_with(1, u32::MAX, 5) };
+                {
+                    let mut state = proposer.state.write().await;
+                    if pending {
+                        state.pending_games.insert(game.index, CompactGameSummary::from(&game));
+                    } else {
+                        state.games.insert(game.index, game);
+                    }
+                }
+
+                assert!(!proposer.release_creation_guard_if_dropped().await.unwrap());
+                assert!(proposer.creation_guard.lock().await.is_some());
+                assert!(view.calls().is_empty());
+            }
+        }
+
+        /// Pins that a failed pool read bubbles and leaves the guard armed.
+        #[tokio::test]
+        async fn failed_pool_read_keeps_the_guard() {
+            let view =
+                Arc::new(RecordingL1View { fail_on: Some("nonce_state"), ..Default::default() });
+            let proposer = proposer_with(view).await;
+
+            assert!(proposer.release_creation_guard_if_dropped().await.is_err());
+            let guard = proposer.creation_guard.lock().await.clone();
+            assert_eq!(
+                guard.map(|guard| (guard.address, guard.sequence_number)),
+                Some((guarded().address, 5))
+            );
         }
     }
 
     mod proposal_timing {
         use super::next_proposal_timestamp;
 
-        /// `FlowGaps` #3 regression: a head lagging by many intervals yields one
-        /// proposal at `max_proposable`, not a crawl across the gap.
         #[test]
-        fn catch_up_proposes_at_max() {
-            assert_eq!(next_proposal_timestamp(100, 6, 700_000), Some(700_000));
+        fn lagging_head_catches_up_by_at_most_the_max_span() {
+            assert_eq!(next_proposal_timestamp(100, 6, 4, 700_000), Some(124));
+            assert_eq!(next_proposal_timestamp(100, 6, 4, 118), Some(118));
+            assert_eq!(next_proposal_timestamp(100, 6, u64::MAX, 700_000), Some(700_000));
+        }
+
+        #[test]
+        fn max_span_of_one_interval_never_jumps() {
+            assert_eq!(next_proposal_timestamp(100, 6, 1, 700_000), Some(106));
         }
 
         #[test]
         fn steady_state_proposes_at_fixed_step() {
             // Gap below two intervals: keep the fixed grid.
-            assert_eq!(next_proposal_timestamp(100, 6, 107), Some(106));
-            assert_eq!(next_proposal_timestamp(100, 6, 111), Some(106));
+            assert_eq!(next_proposal_timestamp(100, 6, 4, 107), Some(106));
+            assert_eq!(next_proposal_timestamp(100, 6, 4, 111), Some(106));
+        }
+
+        #[test]
+        fn exactly_two_intervals_of_lag_catches_up() {
+            assert_eq!(next_proposal_timestamp(100, 6, 4, 112), Some(112));
         }
 
         #[test]
         fn interval_not_elapsed_skips() {
-            assert_eq!(next_proposal_timestamp(100, 6, 105), None);
-            assert_eq!(next_proposal_timestamp(100, 6, 100), None);
-        }
-
-        #[test]
-        fn catch_up_boundary_is_two_intervals() {
-            // Exactly two intervals of lag jumps to the tip.
-            assert_eq!(next_proposal_timestamp(100, 6, 112), Some(112));
+            assert_eq!(next_proposal_timestamp(100, 6, 4, 105), None);
+            assert_eq!(next_proposal_timestamp(100, 6, 4, 100), None);
         }
 
         #[test]
         fn overflow_is_none() {
-            assert_eq!(next_proposal_timestamp(u64::MAX, 1, u64::MAX), None);
+            assert_eq!(next_proposal_timestamp(u64::MAX, 1, 4, u64::MAX), None);
         }
     }
 
@@ -6769,27 +10420,44 @@ mod tests {
 
             // Resolved but not finalized: nothing actionable.
             assert_eq!(
-                bond_claim_action(false, credit, U256::ZERO, 0, DELAY, 100),
+                bond_claim_action(false, false, credit, U256::ZERO, 0, DELAY, 100),
                 BondClaimAction::Wait
             );
             // Finalized with credit: phase 1 unlock.
             assert_eq!(
-                bond_claim_action(true, credit, U256::ZERO, 0, DELAY, 100),
+                bond_claim_action(true, false, credit, U256::ZERO, 0, DELAY, 100),
                 BondClaimAction::Unlock
             );
             // Unlocked, delay not elapsed: wait.
             assert_eq!(
-                bond_claim_action(true, U256::ZERO, amount, 100, DELAY, 100 + DELAY - 1),
+                bond_claim_action(true, true, U256::ZERO, amount, 100, DELAY, 100 + DELAY - 1),
                 BondClaimAction::Wait
             );
             // Delay elapsed at L1 time: phase 2 payout.
             assert_eq!(
-                bond_claim_action(true, U256::ZERO, amount, 100, DELAY, 100 + DELAY),
+                bond_claim_action(true, true, U256::ZERO, amount, 100, DELAY, 100 + DELAY),
                 BondClaimAction::Payout
             );
             // Paid out: evict.
             assert_eq!(
-                bond_claim_action(true, U256::ZERO, U256::ZERO, 0, DELAY, 100 + DELAY),
+                bond_claim_action(true, true, U256::ZERO, U256::ZERO, 0, DELAY, 100 + DELAY),
+                BondClaimAction::Done
+            );
+        }
+
+        /// A finalized game that owes nothing is closed before it can be evicted.
+        #[test]
+        fn open_game_without_credit_is_closed_before_eviction() {
+            assert_eq!(
+                bond_claim_action(false, false, U256::ZERO, U256::ZERO, 0, DELAY, 100),
+                BondClaimAction::Wait
+            );
+            assert_eq!(
+                bond_claim_action(true, false, U256::ZERO, U256::ZERO, 0, DELAY, 100),
+                BondClaimAction::Close
+            );
+            assert_eq!(
+                bond_claim_action(true, true, U256::ZERO, U256::ZERO, 0, DELAY, 100),
                 BondClaimAction::Done
             );
         }
@@ -6813,6 +10481,7 @@ mod tests {
             assert_eq!(
                 bond_claim_action(
                     true,
+                    true,
                     U256::from(1_000),
                     U256::from(1_000),
                     100,
@@ -6829,57 +10498,45 @@ mod tests {
         #[test]
         fn unfinalized_matured_withdrawal_pays_out() {
             assert_eq!(
-                bond_claim_action(false, U256::ZERO, U256::from(1_000), 100, DELAY, 100 + DELAY),
+                bond_claim_action(
+                    false,
+                    true,
+                    U256::ZERO,
+                    U256::from(1_000),
+                    100,
+                    DELAY,
+                    100 + DELAY
+                ),
                 BondClaimAction::Payout
             );
         }
     }
 
     mod deadline_lag {
-        use super::super::{MAX_GAME_DEADLINE_LAG, beyond_deadline_lag, pending_evictable};
+        use super::super::{MAX_GAME_DEADLINE_LAG, beyond_deadline_lag};
 
-        /// The walk cutoff is exclusive at the boundary and symmetric: a game
-        /// exactly `MAX_GAME_DEADLINE_LAG` away is still in; one second
-        /// beyond, in either direction, is out.
+        /// The walk cutoff is one-sided and exclusive at the boundary.
         #[test]
-        fn cutoff_is_exclusive_at_the_boundary() {
-            assert!(!beyond_deadline_lag(1_000_000, 1_000_000));
-            assert!(!beyond_deadline_lag(1_000_000, 1_000_000 + MAX_GAME_DEADLINE_LAG));
-            assert!(beyond_deadline_lag(1_000_000, 1_000_000 + MAX_GAME_DEADLINE_LAG + 1));
-            assert!(beyond_deadline_lag(1_000_000 + MAX_GAME_DEADLINE_LAG + 1, 1_000_000));
-        }
-
-        /// Pending eviction is one-sided: a game behind the anchor beyond
-        /// the lag is evicted, one exactly at the lag is kept, and a game
-        /// ahead of a stalled anchor is never evicted no matter how far.
-        #[test]
-        fn eviction_only_fires_behind_the_anchor() {
+        fn cutoff_only_fires_behind_the_anchor() {
             let anchor = 1_000_000 + MAX_GAME_DEADLINE_LAG + 1;
-            assert!(pending_evictable(anchor, 1_000_000));
-            assert!(!pending_evictable(anchor - 1, 1_000_000));
-            assert!(!pending_evictable(1_000_000, 1_000_000));
-            assert!(!pending_evictable(1_000_000, 1_000_000 + MAX_GAME_DEADLINE_LAG + 1));
-            assert!(!pending_evictable(1_000_000, u64::MAX));
+            assert!(beyond_deadline_lag(anchor, 1_000_000, MAX_GAME_DEADLINE_LAG));
+            assert!(!beyond_deadline_lag(anchor - 1, 1_000_000, MAX_GAME_DEADLINE_LAG));
+            assert!(!beyond_deadline_lag(1_000_000, 1_000_000, MAX_GAME_DEADLINE_LAG));
+            assert!(!beyond_deadline_lag(
+                1_000_000,
+                1_000_000 + MAX_GAME_DEADLINE_LAG + 1,
+                MAX_GAME_DEADLINE_LAG,
+            ));
+            assert!(!beyond_deadline_lag(1_000_000, u64::MAX, MAX_GAME_DEADLINE_LAG));
         }
     }
 
-    mod pending_games {
-        use super::*;
-
-        /// `FlowGaps` #1 regression (state level): pending games are kept out
-        /// of `state.games`, and that exclusion is what makes them
-        /// parent-ineligible - inserted, the far-future game would win head
-        /// selection.
-        #[test]
-        fn pending_games_are_not_parent_eligible() {
-            let validated = game_with(0, u32::MAX, 100);
-            let far_future = game_with(1, u32::MAX, 10_000);
-
-            let without_pending = state(vec![validated.clone()], None);
-            assert_eq!(without_pending.select_canonical_head().unwrap().l2_sequence_number, 100);
-
-            let with_pending = state(vec![validated, far_future], None);
-            assert_eq!(with_pending.select_canonical_head().unwrap().l2_sequence_number, 10_000);
-        }
+    /// Tests build without a release's injected `GIT_VERSION` and `GIT_COMMIT`,
+    /// so the identity reports the unreleased fallbacks.
+    #[test]
+    fn identity_reports_the_build_version_and_commit() {
+        let identity = super::ProposerIdentity::new();
+        assert_eq!(identity.version, "0.0.0-dev");
+        assert_eq!(identity.commit, "unknown");
     }
 }

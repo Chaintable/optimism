@@ -1,4 +1,4 @@
-//! Environment-driven proposer configuration.
+//! Proposer configuration.
 //!
 //! Trimmed from op-succinct's `fault-proof/src/config.rs` (@ 13716c2c):
 //! proof-provider selection, SP1 network knobs, range splitting, and the
@@ -16,10 +16,17 @@ use std::{
 use alloy_primitives::{Address, B256};
 use alloy_transport_http::reqwest::{self, Url};
 use anyhow::{Context, Result, anyhow, bail};
-use kona_sp1_host_utils::{metrics::MetricsListen, network::parse_fulfillment_strategy};
-use sp1_sdk::network::FulfillmentStrategy;
+use kona_registry::{CHAINS, OPCHAINS};
+use kona_sources::redacted_url;
+use kona_sp1_host_utils::{
+    metrics::MetricsListen,
+    network::{determine_network_mode, parse_fulfillment_strategy},
+};
+use kona_sp1_super_range_executor::DEFAULT_MAX_STDIN_BYTES;
+use sp1_core_executor::DEFAULT_MEMORY_LIMIT;
+use sp1_sdk::network::{FulfillmentStrategy, NetworkMode};
 
-use crate::env_var;
+use crate::{env_var, proposer::MAX_GAME_DEADLINE_LAG};
 
 /// Safety level gating how far proposals may advance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +51,7 @@ impl FromStr for ProposalSafety {
 
 /// Which proof provider drives the defend path.
 ///
-/// There is no default: deployments state explicitly whether they buy real
+/// There is no default: deployments state explicitly whether they make real
 /// SP1 proofs or run the ELF-free mock pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofProviderKind {
@@ -54,6 +61,23 @@ pub enum ProofProviderKind {
     /// whose game verifier accepts arbitrary bytes (devstack's mock
     /// verifier) can resolve games proven this way.
     Mock,
+    /// Real SP1 proving on local NVIDIA GPUs through `sp1-gpu-server`.
+    LocalCuda,
+}
+
+impl ProofProviderKind {
+    /// Returns whether this provider makes real SP1 proofs.
+    pub const fn proves_with_sp1(self) -> bool {
+        match self {
+            Self::Network | Self::LocalCuda => true,
+            Self::Mock => false,
+        }
+    }
+
+    /// Returns whether this provider pays for proofs from an SPN account's PROVE balance.
+    pub const fn has_prove_balance(self) -> bool {
+        matches!(self, Self::Network)
+    }
 }
 
 impl FromStr for ProofProviderKind {
@@ -63,12 +87,35 @@ impl FromStr for ProofProviderKind {
         match value.to_ascii_lowercase().as_str() {
             "network" => Ok(Self::Network),
             "mock" => Ok(Self::Mock),
-            other => bail!("{other} (expected network|mock)"),
+            "local-cuda" => Ok(Self::LocalCuda),
+            other => bail!("{other} (expected network|mock|local-cuda)"),
         }
     }
 }
 
-/// Runtime configuration for the proposer, parsed from environment variables.
+/// The consolidation path of a game's references to blocks below a local-safe head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogPath {
+    /// The receipts path: no log-commitment batch proofs. Only for chains with interop off.
+    Receipts,
+    /// The table path, the default: a batch proof for every referenced block below a head. A game
+    /// without such references makes no batches.
+    Table,
+}
+
+impl FromStr for LogPath {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "receipts" => Ok(Self::Receipts),
+            "table" => Ok(Self::Table),
+            other => bail!("{other} (expected receipts|table)"),
+        }
+    }
+}
+
+/// Runtime configuration for the proposer.
 #[derive(Debug, Clone)]
 pub struct ProposerConfig {
     /// The L1 RPC URL.
@@ -83,23 +130,27 @@ pub struct ProposerConfig {
 
     /// Base URL of a prestate artifact directory, accepting `file://` and
     /// `http(s)://` URIs. Each prestate is keyed by the game's
-    /// `absolutePrestate()` hash (the super-aggregation program vkey, which
-    /// embeds the super-range program vkey and therefore uniquely identifies
-    /// both) and maps to two program ELFs, following the op-challenger
-    /// `--prestates-url` convention:
+    /// `absolutePrestate()` hash and maps to the three [`PrestatePrograms`]
+    /// ELFs, following the op-challenger `--prestates-url` convention:
     /// - `<url>/<vkey>.agg.bin.gz` (super-aggregation program)
     /// - `<url>/<vkey>.range.bin.gz` (super-range program)
+    /// - `<url>/<vkey>.log.bin.gz` (log-commitment program)
     ///
     /// The create path checks artifact availability (creation pauses when
-    /// either artifact is missing, since the proposer could not defend such
+    /// any artifact is missing, since the proposer could not defend such
     /// a game); the defend path loads the ELFs from the same location and,
-    /// in network mode, verifies the aggregation ELF hashes to the prestate
-    /// during proving-key setup.
+    /// in the SP1 modes (network and local-cuda), verifies the vkey chain during proving-key
+    /// setup.
     pub prestates_url: Url,
 
-    /// Minimum spacing, in seconds of super-root timestamps, between the
-    /// canonical head and a new proposal.
+    /// Spacing, in seconds of super-root timestamps, between the canonical head and a new
+    /// proposal; positive. A game built on the head spans one interval while the proposer keeps
+    /// up, plus any seconds a UUID-collision walk adds.
     pub proposal_interval_seconds: u64,
+
+    /// Longest span, in proposal intervals, of a game built on the head while the proposer
+    /// catches up from two or more intervals behind.
+    pub max_proposal_span_intervals: NonZeroU64,
 
     /// Safety level bounding the newest proposable timestamp.
     pub proposal_safety: ProposalSafety,
@@ -115,32 +166,37 @@ pub struct ProposerConfig {
     /// Number of L1 blocks behind `latest` to pin reads during sync cycles.
     pub sync_l1_confirmations: u64,
 
-    /// Maximum time (in seconds) to wait for an L1 transaction to reach the
-    /// required confirmations before the watcher gives up.
+    /// Maximum game-deadline lag behind the anchor, in seconds.
+    pub max_game_deadline_lag: u64,
+
+    /// Maximum time (in seconds) for one L1 transaction send, from nonce
+    /// selection through fee bumps until a version reaches the required
+    /// confirmations.
     pub tx_confirmation_timeout: u64,
 
-    /// Optional cap, in wei, on the EIP-1559 max fee per gas the fee
-    /// estimator may set on submitted transactions. Unset = uncapped.
+    /// Optional cap, in wei, on the EIP-1559 max fee per gas of submitted
+    /// transactions, including fee bumps. Unset = uncapped.
     /// A cap below prevailing fees delays inclusion until fees decay; for a
     /// deadline-driven actor that can cost far more than it saves. Leave
     /// unset unless a specific need exists.
     pub max_fee_per_gas: Option<u128>,
 
-    /// Optional cap, in wei, on the EIP-1559 max priority fee per gas the
-    /// fee estimator may set. Unset = uncapped. A cap below prevailing
-    /// fees delays inclusion until fees decay; for a deadline-driven actor
-    /// that can cost far more than it saves. Leave unset unless a specific
-    /// need exists.
+    /// Optional cap, in wei, on the EIP-1559 max priority fee per gas of
+    /// submitted transactions, including fee bumps. Unset = uncapped. A cap
+    /// below prevailing fees delays inclusion until fees decay; for a
+    /// deadline-driven actor that can cost far more than it saves. Leave
+    /// unset unless a specific need exists.
     pub max_priority_fee_per_gas: Option<u128>,
 
-    /// Selects network or mock proving for challenged games.
+    /// Selects network, mock, or local CUDA proving for challenged games.
     pub proof_provider: ProofProviderKind,
 
     /// The L1 beacon API URL serving blob sidecars for derivation witnesses.
     pub l1_beacon_rpc: Url,
 
-    /// L2 execution-layer RPC URLs, one per chain in the dependency set.
-    /// Order is irrelevant: hosts are keyed by their reported chain id.
+    /// L2 execution-layer RPC URLs, one per chain in the dependency set; each must serve a
+    /// different chain. The proposer reads every chain ID at startup and exits on a duplicate
+    /// chain or a node that does not answer.
     pub l2_rpcs: Vec<Url>,
 
     /// Optional rollup config files, one per chain (comma-separated env).
@@ -158,6 +214,13 @@ pub struct ProposerConfig {
     /// Number of proof chunks per defended timestamp span.
     pub range_split_count: RangeSplitCount,
 
+    /// Encoded stdin bytes that one range, consolidation, or log-commitment request may upload.
+    pub max_stdin_bytes: StdinByteLimit,
+
+    /// Testing only: most chains one range request may prove; `None` is no limit. Needs the mock
+    /// proof provider.
+    pub testing_max_range_chains: Option<NonZeroUsize>,
+
     /// Maximum concurrent child (range/consolidation) proofs within one
     /// game's defense.
     pub max_concurrent_range_proofs: NonZeroUsize,
@@ -166,7 +229,7 @@ pub struct ProposerConfig {
     /// rejected at parse time: it would silently disable defense.
     pub max_concurrent_defense_tasks: NonZeroU64,
 
-    /// Prove every owned game while it is still unchallenged (fast finality).
+    /// Prove the signer's owned games while they are still unchallenged (fast finality).
     /// A proven game resolves as soon as its parent does, without waiting out
     /// `maxChallengeDuration`. Trades proof spend for finality latency.
     pub fast_finality_mode: bool,
@@ -177,6 +240,23 @@ pub struct ProposerConfig {
 
     /// SP1 proof-provider settings (timeouts, strategies, limits, prices).
     pub proof_provider_config: ProofProviderConfig,
+
+    /// Local CUDA prover settings.
+    pub local_cuda: LocalCudaConfig,
+
+    /// Consolidation path for blocks below a local-safe head.
+    pub log_path: LogPath,
+
+    /// Optional directory for the on-disk preimage stores and log trees of witness collections.
+    /// Absent = they stay in memory. At startup the proposer creates it and removes the
+    /// `collection-*` entries that a previous process left there.
+    pub data_dir: Option<PathBuf>,
+
+    /// Addresses besides the signer whose games this proposer owns
+    /// (`OP_ZK_PROPOSER_OWNED_CREATORS`), such as a rotated-out signer whose games
+    /// still need defense. The signer is always owned and need not be listed; empty means the
+    /// signer only.
+    pub owned_creators: Vec<Address>,
 }
 
 fn required_env(suffix: &str) -> Result<String> {
@@ -189,6 +269,15 @@ fn optional_env(suffix: &str) -> Option<String> {
     match env::var(name) {
         Ok(value) if !value.is_empty() => Some(value),
         _ => None,
+    }
+}
+
+fn explicit_factory_address_env() -> Result<Option<String>> {
+    let name = env_var("FACTORY_ADDRESS");
+    match env::var(&name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(err) => Err(anyhow!("invalid {name}: {err}")),
     }
 }
 
@@ -221,22 +310,90 @@ where
         .transpose()
 }
 
+fn resolve_factory_address(
+    explicit_address: Option<&str>,
+    network: Option<&str>,
+) -> Result<Address> {
+    let address_name = env_var("FACTORY_ADDRESS");
+    if let Some(address) = explicit_address {
+        return address.parse().map_err(|err| anyhow!("invalid {address_name}: {err}"));
+    }
+
+    let network = network.ok_or_else(|| anyhow!("{address_name} or --network is required"))?;
+    factory_address_from_network(network)
+}
+
+fn factory_address_from_network(network: &str) -> Result<Address> {
+    let chain = CHAINS
+        .chains
+        .iter()
+        .find(|chain| network_matches_identifier(network, &chain.identifier))
+        .ok_or_else(|| anyhow!("unknown network {network:?}"))?;
+    let chain_id = chain.chain_id;
+    let chain_config = OPCHAINS
+        .get(&chain_id)
+        .expect("chain list and chain configs must contain the same chain IDs");
+
+    chain_config
+        .addresses
+        .as_ref()
+        .and_then(|addresses| addresses.dispute_game_factory_proxy)
+        .ok_or_else(|| {
+            anyhow!("network {network:?} (chain ID {chain_id}) has no dispute game factory proxy")
+        })
+}
+
+fn network_matches_identifier(network: &str, identifier: &str) -> bool {
+    let Some((superchain, chain)) = identifier.split_once('/') else {
+        return false;
+    };
+    let Some(network_chain) = network.get(..chain.len()) else {
+        return false;
+    };
+    let Some(network_superchain) =
+        network.get(chain.len()..).and_then(|suffix| suffix.strip_prefix('-'))
+    else {
+        return false;
+    };
+
+    network_chain.eq_ignore_ascii_case(chain) && network_superchain.eq_ignore_ascii_case(superchain)
+}
+
 impl ProposerConfig {
-    /// Parses the configuration from environment variables, applying defaults
-    /// for optional settings and failing on missing or invalid required ones.
-    pub fn from_env() -> Result<Self> {
+    /// Reads environment settings and resolves the factory address.
+    ///
+    /// The explicit factory-address environment variable takes precedence over
+    /// the predefined network name.
+    pub fn from_env(network: Option<&str>) -> Result<Self> {
+        let explicit_factory_address = explicit_factory_address_env()?;
+        let factory_address =
+            resolve_factory_address(explicit_factory_address.as_deref(), network)?;
         let tx_confirmation_timeout = parsed_env_or("TX_CONFIRMATION_TIMEOUT", 180u64)?;
+        let max_game_deadline_lag =
+            parsed_env_or("MAX_GAME_DEADLINE_LAG_SECONDS", MAX_GAME_DEADLINE_LAG)?;
+        anyhow::ensure!(
+            max_game_deadline_lag > 0,
+            "{} must be positive",
+            env_var("MAX_GAME_DEADLINE_LAG_SECONDS")
+        );
         anyhow::ensure!(
             tx_confirmation_timeout > 0,
             "{} must be positive (0 would time out every transaction immediately)",
             env_var("TX_CONFIRMATION_TIMEOUT")
+        );
+        let proposal_interval_seconds = parsed_env_or("PROPOSAL_INTERVAL_SECONDS", 3600u64)?;
+        anyhow::ensure!(
+            proposal_interval_seconds > 0,
+            "{} must be positive",
+            env_var("PROPOSAL_INTERVAL_SECONDS")
         );
 
         let proof_provider_name = env_var("PROOF_PROVIDER");
         let proof_provider = env::var(&proof_provider_name)
             .with_context(|| {
                 format!(
-                    "{proof_provider_name} not set (expected network|mock; there is no default)"
+                    "{proof_provider_name} not set (expected network|mock|local-cuda; there is \
+                     no default)"
                 )
             })?
             .parse::<ProofProviderKind>()
@@ -247,16 +404,27 @@ impl ProposerConfig {
         let superroot_rpcs_name = env_var("SUPERROOT_RPCS");
         let superroot_rpcs = parse_url_list(&required_env("SUPERROOT_RPCS")?)
             .with_context(|| format!("invalid {superroot_rpcs_name}"))?;
+        let testing_max_range_chains = parsed_optional_env("TESTING_MAX_RANGE_CHAINS")?;
+        anyhow::ensure!(
+            testing_max_range_chains.is_none() || proof_provider == ProofProviderKind::Mock,
+            "{} is testing only and needs {proof_provider_name}=mock",
+            env_var("TESTING_MAX_RANGE_CHAINS")
+        );
         Ok(Self {
             l1_rpc: parsed_required_env("L1_RPC")?,
             superroot_rpcs,
-            factory_address: parsed_required_env("FACTORY_ADDRESS")?,
+            factory_address,
             prestates_url: parsed_required_env("PRESTATES_URL")?,
-            proposal_interval_seconds: parsed_env_or("PROPOSAL_INTERVAL_SECONDS", 3600u64)?,
+            proposal_interval_seconds,
+            max_proposal_span_intervals: parsed_env_or(
+                "MAX_PROPOSAL_SPAN_INTERVALS",
+                NonZeroU64::new(4).expect("4 is non-zero"),
+            )?,
             proposal_safety: parsed_env_or("PROPOSAL_SAFETY", ProposalSafety::Finalized)?,
             fetch_interval: parsed_env_or("FETCH_INTERVAL", 30u64)?,
             metrics_listen: parsed_env_or("METRICS_PORT", MetricsListen::default())?,
             sync_l1_confirmations: parsed_env_or("SYNC_L1_CONFIRMATIONS", 0u64)?,
+            max_game_deadline_lag,
             tx_confirmation_timeout,
             max_fee_per_gas: parsed_optional_env("MAX_FEE_PER_GAS")?,
             max_priority_fee_per_gas: parsed_optional_env("MAX_PRIORITY_FEE_PER_GAS")?,
@@ -268,6 +436,8 @@ impl ProposerConfig {
             l1_config_path: optional_env("L1_CONFIG_PATH").map(PathBuf::from),
             dependency_set_path: optional_env("DEPENDENCY_SET_PATH").map(PathBuf::from),
             range_split_count: parsed_env_or("RANGE_SPLIT_COUNT", RangeSplitCount::default())?,
+            max_stdin_bytes: parsed_env_or("MAX_STDIN_BYTES", StdinByteLimit::default())?,
+            testing_max_range_chains,
             max_concurrent_range_proofs: parsed_env_or(
                 "MAX_CONCURRENT_RANGE_PROOFS",
                 NonZeroUsize::MIN,
@@ -282,16 +452,41 @@ impl ProposerConfig {
                 NonZeroU64::MIN,
             )?,
             proof_provider_config: ProofProviderConfig::from_env()?,
+            local_cuda: LocalCudaConfig::from_env()?,
+            log_path: parsed_env_or("LOG_PATH", LogPath::Table)?,
+            data_dir: optional_env("DATA_DIR").map(PathBuf::from),
+            owned_creators: optional_env("OWNED_CREATORS")
+                .map(|list| {
+                    parse_address_list(&list)
+                        .with_context(|| format!("invalid {}", env_var("OWNED_CREATORS")))
+                })
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }
 
-/// Renders a URL for logging with any userinfo stripped.
-pub fn redacted_url(url: &Url) -> String {
-    let mut url = url.clone();
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.to_string()
+fn parse_address_list(value: &str) -> Result<Vec<Address>> {
+    let mut addresses = Vec::new();
+    for entry in value.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
+        let address = parse_address(entry)?;
+        anyhow::ensure!(address != Address::ZERO, "zero address");
+        anyhow::ensure!(!addresses.contains(&address), "duplicate address {address}");
+        addresses.push(address);
+    }
+    anyhow::ensure!(!addresses.is_empty(), "expected at least one address");
+    Ok(addresses)
+}
+
+/// Parses a hex address, enforcing its EIP-55 checksum when the entry mixes cases.
+fn parse_address(entry: &str) -> Result<Address> {
+    let hex = entry.strip_prefix("0x").unwrap_or(entry);
+    if hex.bytes().any(|b| b.is_ascii_uppercase()) && hex.bytes().any(|b| b.is_ascii_lowercase()) {
+        Address::parse_checksummed(entry, None)
+            .map_err(|err| anyhow!("invalid address {entry}: {err}"))
+    } else {
+        entry.parse::<Address>().map_err(|err| anyhow!("invalid address {entry}: {err}"))
+    }
 }
 
 fn parse_url_list(value: &str) -> Result<Vec<Url>> {
@@ -308,6 +503,9 @@ fn parse_url_list(value: &str) -> Result<Vec<Url>> {
 const DEFAULT_PROOF_CYCLE_LIMIT: u64 = 1_000_000_000_000;
 const DEFAULT_RANGE_GAS_LIMIT: u64 = 200_000_000_000;
 const DEFAULT_AGG_GAS_LIMIT: u64 = 1_000_000_000;
+/// A full batch, about 0.44 of the limit in measured PGU, takes about 45 minutes on a fast prover,
+/// so bidders accept it under the default timeout.
+const DEFAULT_LOG_GAS_LIMIT: u64 = 100_000_000_000;
 
 /// Floor on how long an auction stays open, so the field can bid and undercut
 /// rather than the fastest poller winning at the ceiling. Observed arrivals are
@@ -325,14 +523,14 @@ const AUCTION_ASSIGNMENT_MARGIN_SECONDS: u64 = 30;
 /// SP1 proof-provider settings (timeouts, strategies, limits, prices).
 ///
 /// Parsed in mock mode too, but all values have defaults and require no credentials.
-/// `KONA_SP1_PROPOSER_NETWORK_PRIVATE_KEY` is read only when the network provider is built.
+/// `OP_ZK_PROPOSER_NETWORK_PRIVATE_KEY` is read only when the network provider is built.
 #[derive(Debug, Clone)]
 pub struct ProofProviderConfig {
     /// Per-proof timeout in seconds: the server-side deadline for proof
     /// requests and the client-side maximum wait.
     pub timeout: u64,
-    /// Timeout in seconds for individual network API calls (calls exceeding
-    /// it are retried).
+    /// Timeout in seconds for SP1 API calls and metric observations, including
+    /// L1 balance and super-root queries.
     pub network_calls_timeout: u64,
     /// Cancel requests still unassigned past `created_at + auction_timeout`
     /// seconds (mainnet auctions only).
@@ -349,6 +547,13 @@ pub struct ProofProviderConfig {
     pub agg_cycle_limit: u64,
     /// Gas limit for the aggregation proof request.
     pub agg_gas_limit: u64,
+    /// Fulfillment strategy for log-commitment batch proofs.
+    pub log_proof_strategy: FulfillmentStrategy,
+    /// Cycle limit for log-commitment batch proof requests.
+    pub log_cycle_limit: u64,
+    /// Gas limit for log-commitment batch proof requests. A batch stays within 80% of it by
+    /// estimate, unless it holds one block.
+    pub log_gas_limit: u64,
     /// Optional maximum price per proving gas unit.
     pub max_price_per_pgu: Option<NonZeroU64>,
     /// Minimum auction period in seconds.
@@ -402,10 +607,101 @@ impl ProofProviderConfig {
             range_gas_limit: parsed_env_or("RANGE_GAS_LIMIT", DEFAULT_RANGE_GAS_LIMIT)?,
             agg_cycle_limit: parsed_env_or("AGG_CYCLE_LIMIT", DEFAULT_PROOF_CYCLE_LIMIT)?,
             agg_gas_limit: parsed_env_or("AGG_GAS_LIMIT", DEFAULT_AGG_GAS_LIMIT)?,
+            log_proof_strategy: parse_fulfillment_strategy(env_or("LOG_PROOF_STRATEGY", "auction"))
+                .with_context(|| format!("invalid {}", env_var("LOG_PROOF_STRATEGY")))?,
+            log_cycle_limit: parsed_env_or("LOG_CYCLE_LIMIT", DEFAULT_PROOF_CYCLE_LIMIT)?,
+            log_gas_limit: parsed_env_or("LOG_GAS_LIMIT", DEFAULT_LOG_GAS_LIMIT)?,
             max_price_per_pgu: parsed_optional_env::<u64>("MAX_PRICE_PER_PGU")?
                 .and_then(NonZeroU64::new),
             min_auction_period,
         })
+    }
+
+    /// The SPN network mode of the request strategies. The log strategy must give the mode of the
+    /// range and aggregation strategies.
+    pub fn network_mode(&self) -> Result<NetworkMode> {
+        let mode = determine_network_mode(self.range_proof_strategy, self.agg_proof_strategy)?;
+        let log_mode = determine_network_mode(self.range_proof_strategy, self.log_proof_strategy)
+            .with_context(|| format!("invalid {}", env_var("LOG_PROOF_STRATEGY")))?;
+        anyhow::ensure!(
+            log_mode == mode,
+            "{} gives network mode {log_mode:?}, but the range and aggregation strategies give \
+             {mode:?}",
+            env_var("LOG_PROOF_STRATEGY"),
+        );
+        Ok(mode)
+    }
+}
+
+/// Local CUDA prover settings.
+///
+/// Parsed in every mode; all values have defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCudaConfig {
+    /// CUDA device IDs (see [`CudaDevices`]).
+    pub devices: CudaDevices,
+    /// RSS limit in bytes of each pre-execution's executor child process.
+    pub memory_limit_bytes: NonZeroU64,
+    /// The `sp1-gpu-server` binary; the `op-zk-proposer-cuda` image installs it at the default.
+    pub server_path: PathBuf,
+}
+
+impl Default for LocalCudaConfig {
+    fn default() -> Self {
+        Self {
+            devices: CudaDevices::default(),
+            memory_limit_bytes: NonZeroU64::new(DEFAULT_MEMORY_LIMIT)
+                .expect("SP1's default memory limit is non-zero"),
+            server_path: PathBuf::from("/usr/local/bin/sp1-gpu-server"),
+        }
+    }
+}
+
+impl LocalCudaConfig {
+    /// Reads local CUDA prover settings from environment variables.
+    pub fn from_env() -> Result<Self> {
+        let defaults = Self::default();
+        Ok(Self {
+            devices: parsed_env_or("CUDA_DEVICES", defaults.devices)?,
+            memory_limit_bytes: parsed_env_or(
+                "CUDA_MEMORY_LIMIT_BYTES",
+                defaults.memory_limit_bytes,
+            )?,
+            server_path: optional_env("CUDA_SERVER_PATH")
+                .map_or(defaults.server_path, PathBuf::from),
+        })
+    }
+}
+
+/// CUDA device IDs, one `sp1-gpu-server` each: non-empty and without duplicates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CudaDevices(Vec<u32>);
+
+impl CudaDevices {
+    /// Returns the device IDs.
+    pub fn ids(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+impl Default for CudaDevices {
+    fn default() -> Self {
+        Self(vec![0])
+    }
+}
+
+impl FromStr for CudaDevices {
+    type Err = anyhow::Error;
+
+    /// Parses a comma-separated list. An empty entry fails to parse, so the list is never empty.
+    fn from_str(list: &str) -> Result<Self> {
+        let mut devices = Vec::new();
+        for entry in list.split(',').map(str::trim) {
+            let device = entry.parse::<u32>().map_err(|err| anyhow!("device {entry:?}: {err}"))?;
+            anyhow::ensure!(!devices.contains(&device), "duplicate device {device}");
+            devices.push(device);
+        }
+        Ok(Self(devices))
     }
 }
 
@@ -496,11 +792,56 @@ impl FromStr for RangeSplitCount {
         Self::new(count)
     }
 }
+
+/// Encoded stdin bytes that one range, consolidation, or log-commitment request may upload: its
+/// input buffers and embedded proofs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StdinByteLimit(NonZeroU64);
+
+impl StdinByteLimit {
+    /// Default: [`DEFAULT_MAX_STDIN_BYTES`] (1.5 GiB).
+    pub const DEFAULT: u64 = DEFAULT_MAX_STDIN_BYTES;
+    /// 2 GiB: a witness archive must stay under rkyv's 32-bit offsets anyway.
+    pub const MAX: u64 = 1 << 31;
+
+    /// Creates a limit, accepting 1 to [`Self::MAX`] bytes.
+    pub fn new(bytes: u64) -> Result<Self> {
+        match NonZeroU64::new(bytes) {
+            Some(bytes) if bytes.get() <= Self::MAX => Ok(Self(bytes)),
+            _ => bail!("max stdin bytes must be between 1 and {}, got {bytes}", Self::MAX),
+        }
+    }
+
+    /// Returns the limit in bytes.
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl Default for StdinByteLimit {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT).expect("default is a valid stdin byte limit")
+    }
+}
+
+impl FromStr for StdinByteLimit {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let bytes = value
+            .parse::<u64>()
+            .map_err(|err| anyhow!("invalid max stdin bytes {value}: {err}"))?;
+        Self::new(bytes)
+    }
+}
+
 /// Artifact suffix for the super-aggregation program ELF.
 pub const AGGREGATION_ARTIFACT_SUFFIX: &str = ".agg.bin.gz";
 /// Artifact suffix for the super-range program ELF (whose vkey the
 /// aggregation program embeds).
 pub const RANGE_ARTIFACT_SUFFIX: &str = ".range.bin.gz";
+/// Artifact suffix for the log-commitment program ELF.
+pub const LOG_COMMITMENT_ARTIFACT_SUFFIX: &str = ".log.bin.gz";
 
 /// Returns the artifact URL for `prestate` with the given suffix under the
 /// `base` directory URL: `<base>/<prestate><suffix>`.
@@ -516,33 +857,47 @@ pub fn prestate_artifact_url(base: &Url, prestate: B256, suffix: &str) -> Result
 }
 
 /// The program ELFs a prestate resolves to: the super-aggregation program
-/// (whose vkey is the on-chain `absolutePrestate()`) and the super-range
-/// program (whose vkey the aggregation program embeds, making the prestate
-/// hash a unique key for both).
+/// (whose vkey is the on-chain `absolutePrestate()`), the super-range
+/// program (whose vkey the aggregation program embeds), and the
+/// log-commitment program (whose vkey the super-range program embeds).
+/// The prestate hash is therefore a unique key for all three.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrestatePrograms {
     /// Decompressed super-aggregation program ELF.
     pub aggregation_elf: Vec<u8>,
     /// Decompressed super-range program ELF.
     pub range_elf: Vec<u8>,
+    /// Decompressed log-commitment program ELF.
+    pub log_commitment_elf: Vec<u8>,
 }
 
-/// Loads and decompresses both program ELFs for `prestate` from `base`
+#[cfg(test)]
+impl PrestatePrograms {
+    /// Programs whose three ELFs are `[byte]`.
+    pub(crate) fn stub(byte: u8) -> Self {
+        Self { aggregation_elf: vec![byte], range_elf: vec![byte], log_commitment_elf: vec![byte] }
+    }
+}
+
+/// Loads and decompresses the three program ELFs for `prestate` from `base`
 /// (`file://` reads the filesystem; `http(s)://` issues GET requests).
 ///
-/// Fails when either artifact is missing, unreadable, or not valid gzip.
+/// Fails when any artifact is missing, unreadable, or not valid gzip.
 /// The create path uses a successful load as the proof that games with this
 /// prestate are defendable; the defend path proves with the returned ELFs.
-/// In network mode, `PrestateCache::proof_keys` later verifies during SP1
-/// proving-key setup that the aggregation ELF actually hashes to `prestate`;
-/// mock mode never executes the artifacts and skips that check.
+/// In the SP1 modes, `PrestateCache::proof_keys` later verifies the vkeys
+/// during SP1 proving-key setup; mock mode never executes the artifacts and
+/// skips that check.
 pub async fn load_prestate(base: &Url, prestate: B256) -> Result<PrestatePrograms> {
     let aggregation_elf =
         fetch_artifact(&prestate_artifact_url(base, prestate, AGGREGATION_ARTIFACT_SUFFIX)?)
             .await?;
     let range_elf =
         fetch_artifact(&prestate_artifact_url(base, prestate, RANGE_ARTIFACT_SUFFIX)?).await?;
-    Ok(PrestatePrograms { aggregation_elf, range_elf })
+    let log_commitment_elf =
+        fetch_artifact(&prestate_artifact_url(base, prestate, LOG_COMMITMENT_ARTIFACT_SUFFIX)?)
+            .await?;
+    Ok(PrestatePrograms { aggregation_elf, range_elf, log_commitment_elf })
 }
 
 /// Maximum time for fetching a single prestate artifact, matching
@@ -591,27 +946,35 @@ async fn fetch_artifact(url: &Url) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use serial_test::serial;
+
     use super::*;
+
+    /// Removes every `OP_ZK_PROPOSER_*` variable.
+    fn clear_proposer_env() {
+        for (name, _) in env::vars_os() {
+            if name.to_string_lossy().starts_with(crate::ENV_VAR_PREFIX) {
+                // SAFETY: The environment-mutating tests in this crate are serialized.
+                unsafe { env::remove_var(name) };
+            }
+        }
+    }
+
+    fn set_proposer_env(suffix: &str, value: &str) {
+        // SAFETY: The environment-mutating tests in this crate are serialized.
+        unsafe { env::set_var(env_var(suffix), value) };
+    }
+
+    fn remove_proposer_env(suffix: &str) {
+        // SAFETY: The environment-mutating tests in this crate are serialized.
+        unsafe { env::remove_var(env_var(suffix)) };
+    }
 
     #[test]
     fn proposal_safety_parsing() {
         assert_eq!(ProposalSafety::from_str("safe").unwrap(), ProposalSafety::Safe);
         assert_eq!(ProposalSafety::from_str("Finalized").unwrap(), ProposalSafety::Finalized);
         assert!(ProposalSafety::from_str("latest").is_err());
-    }
-
-    #[test]
-    fn redacted_url_strips_userinfo() {
-        let url: Url = "https://user:secret@rpc.example.com/key".parse().unwrap();
-        assert_eq!(redacted_url(&url), "https://rpc.example.com/key");
-        let plain: Url = "http://127.0.0.1:8545/".parse().unwrap();
-        assert_eq!(redacted_url(&plain), "http://127.0.0.1:8545/");
-        // file:// URLs cannot carry userinfo: set_username/set_password return
-        // Err, which redacted_url ignores. This pins that choice (panicking on
-        // Err would break file:// prestate URLs) and that the URL renders
-        // unchanged.
-        let file: Url = "file:///data/prestates".parse().unwrap();
-        assert_eq!(redacted_url(&file), "file:///data/prestates");
     }
 
     mod prestates {
@@ -635,6 +998,7 @@ mod tests {
         fn write_artifacts(dir: &std::path::Path) {
             write_artifact(dir, AGGREGATION_ARTIFACT_SUFFIX, b"aggregation-elf");
             write_artifact(dir, RANGE_ARTIFACT_SUFFIX, b"range-elf");
+            write_artifact(dir, LOG_COMMITMENT_ARTIFACT_SUFFIX, b"log-commitment-elf");
         }
 
         #[test]
@@ -653,13 +1017,25 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn loads_and_decompresses_both_programs() {
+        async fn loads_and_decompresses_three_programs() {
             let dir = artifact_dir("present");
             write_artifacts(&dir);
             let base = Url::from_directory_path(&dir).unwrap();
             let programs = load_prestate(&base, HASH_A.parse::<B256>().unwrap()).await.unwrap();
             assert_eq!(programs.aggregation_elf, b"aggregation-elf");
             assert_eq!(programs.range_elf, b"range-elf");
+            assert_eq!(programs.log_commitment_elf, b"log-commitment-elf");
+        }
+
+        /// Pins a failed load when only the log-commitment artifact is missing.
+        #[tokio::test]
+        async fn missing_log_commitment_artifact_fails_to_load() {
+            let dir = artifact_dir("no-log");
+            write_artifact(&dir, AGGREGATION_ARTIFACT_SUFFIX, b"aggregation-elf");
+            write_artifact(&dir, RANGE_ARTIFACT_SUFFIX, b"range-elf");
+            let base = Url::from_directory_path(&dir).unwrap();
+            let err = load_prestate(&base, HASH_A.parse::<B256>().unwrap()).await.unwrap_err();
+            assert!(format!("{err:#}").contains(LOG_COMMITMENT_ARTIFACT_SUFFIX), "{err:#}");
         }
 
         #[tokio::test]
@@ -670,9 +1046,8 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn one_missing_artifact_fails_to_load() {
-            // Proving needs both programs: the aggregation ELF alone is not
-            // enough to defend a game.
+        async fn aggregation_artifact_alone_fails_to_load() {
+            // The aggregation ELF alone cannot defend a game.
             let dir = artifact_dir("agg-only");
             write_artifact(&dir, AGGREGATION_ARTIFACT_SUFFIX, b"aggregation-elf");
             let base = Url::from_directory_path(&dir).unwrap();
@@ -698,12 +1073,62 @@ mod tests {
         }
     }
 
-    mod proving_config {
+    mod factory_address {
         use super::*;
 
-        fn set_proposer_env(suffix: &str, value: &str) {
-            unsafe { env::set_var(env_var(suffix), value) };
+        fn registry_factory(chain_id: u64) -> Address {
+            OPCHAINS
+                .get(&chain_id)
+                .and_then(|config| config.addresses.as_ref())
+                .and_then(|addresses| addresses.dispute_game_factory_proxy)
+                .expect("dispute game factory missing from registry")
         }
+
+        #[test]
+        fn standard_network_resolves_registry_factory() {
+            assert_eq!(factory_address_from_network("op-mainnet").unwrap(), registry_factory(10));
+        }
+
+        #[test]
+        fn network_names_are_case_insensitive_and_preserve_hyphens() {
+            assert!(network_matches_identifier("A-B-C-D", "c-d/a-b"));
+            assert!(!network_matches_identifier("A-B-C-D", "a-b/c-d"));
+        }
+
+        #[test]
+        fn explicit_factory_takes_precedence() {
+            let address = "0x000000000000000000000000000000000000dEaD";
+            assert_eq!(
+                resolve_factory_address(Some(address), Some("not-a-network")).unwrap(),
+                address.parse::<Address>().unwrap()
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn empty_explicit_factory_does_not_fall_back() {
+            clear_proposer_env();
+            set_proposer_env("FACTORY_ADDRESS", "");
+            let name = env_var("FACTORY_ADDRESS");
+
+            let explicit_factory_address = explicit_factory_address_env().unwrap();
+            let err =
+                resolve_factory_address(explicit_factory_address.as_deref(), Some("op-mainnet"))
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains(&name), "unexpected error: {err}");
+        }
+
+        #[test]
+        fn missing_factory_source_is_rejected() {
+            let err = resolve_factory_address(None, None).unwrap_err().to_string();
+            assert!(err.contains("OP_ZK_PROPOSER_FACTORY_ADDRESS"), "unexpected error: {err}");
+            assert!(err.contains("--network"), "unexpected error: {err}");
+        }
+    }
+
+    mod proving_config {
+        use super::*;
 
         #[test]
         fn proof_provider_kind_parse_rejects_unknown() {
@@ -711,6 +1136,62 @@ mod tests {
             assert_eq!(ProofProviderKind::from_str("Mock").unwrap(), ProofProviderKind::Mock);
             assert!(ProofProviderKind::from_str("cluster").is_err());
             assert!(ProofProviderKind::from_str("").is_err());
+        }
+
+        #[test]
+        fn proof_provider_kind_parses_local_cuda() {
+            for value in ["local-cuda", "Local-CUDA"] {
+                assert_eq!(
+                    ProofProviderKind::from_str(value).unwrap(),
+                    ProofProviderKind::LocalCuda
+                );
+            }
+        }
+
+        #[test]
+        fn proves_with_sp1_classifies_every_kind() {
+            assert!(ProofProviderKind::Network.proves_with_sp1());
+            assert!(ProofProviderKind::LocalCuda.proves_with_sp1());
+            assert!(!ProofProviderKind::Mock.proves_with_sp1());
+            assert!(ProofProviderKind::Network.has_prove_balance());
+            assert!(!ProofProviderKind::LocalCuda.has_prove_balance());
+            assert!(!ProofProviderKind::Mock.has_prove_balance());
+        }
+
+        #[test]
+        #[serial]
+        fn cuda_devices_default_to_zero() {
+            clear_proposer_env();
+            assert_eq!(LocalCudaConfig::from_env().unwrap(), LocalCudaConfig::default());
+            assert_eq!(LocalCudaConfig::default().devices.ids(), [0]);
+            set_proposer_env("CUDA_DEVICES", "1, 3");
+            assert_eq!(LocalCudaConfig::from_env().unwrap().devices.ids(), [1, 3]);
+            set_proposer_env("CUDA_SERVER_PATH", "/opt/gpu/sp1-gpu-server");
+            assert_eq!(
+                LocalCudaConfig::from_env().unwrap().server_path,
+                PathBuf::from("/opt/gpu/sp1-gpu-server")
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn cuda_devices_reject_empty_entries_and_duplicates() {
+            clear_proposer_env();
+            assert!("".parse::<CudaDevices>().is_err());
+            for invalid in ["0,0", "x", "1,"] {
+                set_proposer_env("CUDA_DEVICES", invalid);
+                let err = LocalCudaConfig::from_env().unwrap_err().to_string();
+                assert!(err.contains("OP_ZK_PROPOSER_CUDA_DEVICES"), "{invalid:?}: {err}");
+            }
+        }
+
+        #[test]
+        #[serial]
+        fn cuda_memory_limit_rejects_zero() {
+            clear_proposer_env();
+            set_proposer_env("CUDA_MEMORY_LIMIT_BYTES", "0");
+            let err = LocalCudaConfig::from_env().unwrap_err().to_string();
+            assert!(err.contains("OP_ZK_PROPOSER_CUDA_MEMORY_LIMIT_BYTES"), "unexpected: {err}");
         }
 
         #[test]
@@ -771,57 +1252,127 @@ mod tests {
             assert!(RangeSplitCount::one().split(6, 5).is_err());
         }
 
-        /// Safe under nextest's process-per-test model; environment mutation
-        /// is `unsafe` on edition 2024.
         #[test]
+        #[serial]
         fn auction_period_crowding_the_cancel_timeout_is_rejected() {
+            clear_proposer_env();
             // An auction needs assignment margin before the cancellation timeout.
             set_proposer_env("AUCTION_TIMEOUT", "300");
             for crowding in ["300", "290"] {
                 set_proposer_env("MIN_AUCTION_PERIOD", crowding);
                 let err = ProofProviderConfig::from_env().unwrap_err().to_string();
-                assert!(err.contains("KONA_SP1_PROPOSER_MIN_AUCTION_PERIOD"), "unexpected: {err}");
-                assert!(err.contains("KONA_SP1_PROPOSER_AUCTION_TIMEOUT"), "unexpected: {err}");
+                assert!(err.contains("OP_ZK_PROPOSER_MIN_AUCTION_PERIOD"), "unexpected: {err}");
+                assert!(err.contains("OP_ZK_PROPOSER_AUCTION_TIMEOUT"), "unexpected: {err}");
             }
 
             set_proposer_env("MIN_AUCTION_PERIOD", "270");
             assert_eq!(ProofProviderConfig::from_env().unwrap().min_auction_period, 270);
         }
 
-        /// Safe under nextest's process-per-test model; environment mutation
-        /// is `unsafe` on edition 2024.
         #[test]
+        #[serial]
+        fn owned_creators_parses_comma_list_and_rejects_bad_entries() {
+            clear_proposer_env();
+            set_required_mock_env();
+            assert!(ProposerConfig::from_env(None).unwrap().owned_creators.is_empty());
+
+            let first = Address::repeat_byte(0x11);
+            let second = Address::repeat_byte(0x22);
+            set_proposer_env("OWNED_CREATORS", &format!(" {first}, ,{second} "));
+            assert_eq!(ProposerConfig::from_env(None).unwrap().owned_creators, vec![first, second]);
+
+            let lettered = Address::repeat_byte(0xab);
+            let checksummed = lettered.to_checksum(None);
+            for valid in [checksummed.clone(), checksummed.to_lowercase()] {
+                set_proposer_env("OWNED_CREATORS", &valid);
+                assert_eq!(ProposerConfig::from_env(None).unwrap().owned_creators, vec![lettered]);
+            }
+            let mut miscased = checksummed.into_bytes();
+            let letter = miscased.iter().skip(2).position(u8::is_ascii_alphabetic).unwrap() + 2;
+            miscased[letter] ^= 0x20;
+            let miscased = String::from_utf8(miscased).unwrap();
+
+            for invalid in [
+                format!("{first},{first}"),
+                "0x1234".to_string(),
+                " , ".to_string(),
+                Address::ZERO.to_string(),
+                miscased,
+            ] {
+                set_proposer_env("OWNED_CREATORS", &invalid);
+                let err = format!("{:#}", ProposerConfig::from_env(None).unwrap_err());
+                assert!(err.contains("invalid OP_ZK_PROPOSER_OWNED_CREATORS"), "{invalid}: {err}");
+            }
+            remove_proposer_env("OWNED_CREATORS");
+        }
+
+        #[test]
+        #[serial]
         fn from_env_requires_defend_path_vars() {
+            clear_proposer_env();
             set_proposer_env("L1_RPC", "http://127.0.0.1:8545");
             set_proposer_env("SUPERROOT_RPCS", "http://127.0.0.1:9545,http://127.0.0.1:9546");
             set_proposer_env("FACTORY_ADDRESS", "0x000000000000000000000000000000000000dEaD");
             set_proposer_env("PRESTATES_URL", "file:///tmp/prestates");
 
             // The proof provider has no default.
-            let err = ProposerConfig::from_env().unwrap_err().to_string();
-            assert!(err.contains("KONA_SP1_PROPOSER_PROOF_PROVIDER"), "unexpected error: {err}");
+            let err = ProposerConfig::from_env(None).unwrap_err().to_string();
+            assert!(err.contains("OP_ZK_PROPOSER_PROOF_PROVIDER"), "unexpected error: {err}");
 
             set_proposer_env("PROOF_PROVIDER", "mock");
-            let err = ProposerConfig::from_env().unwrap_err().to_string();
-            assert!(err.contains("KONA_SP1_PROPOSER_L2_RPCS"), "unexpected error: {err}");
+            let err = ProposerConfig::from_env(None).unwrap_err().to_string();
+            assert!(err.contains("OP_ZK_PROPOSER_L2_RPCS"), "unexpected error: {err}");
 
             set_proposer_env("L2_RPCS", "http://127.0.0.1:8646,http://127.0.0.1:8647");
-            let err = ProposerConfig::from_env().unwrap_err().to_string();
-            assert!(err.contains("KONA_SP1_PROPOSER_L1_BEACON_RPC"), "unexpected error: {err}");
+            let err = ProposerConfig::from_env(None).unwrap_err().to_string();
+            assert!(err.contains("OP_ZK_PROPOSER_L1_BEACON_RPC"), "unexpected error: {err}");
 
             // Mock mode requires no SPN credentials.
             set_proposer_env("L1_BEACON_RPC", "http://127.0.0.1:5052");
-            let config = ProposerConfig::from_env().unwrap();
+            let config = ProposerConfig::from_env(None).unwrap();
             assert_eq!(config.proof_provider, ProofProviderKind::Mock);
             assert_eq!(config.superroot_rpcs.len(), 2);
             assert_eq!(config.l2_rpcs.len(), 2);
             assert!(config.rollup_config_paths.is_none());
             assert_eq!(config.tx_confirmation_timeout, 180);
+            assert_eq!(config.max_game_deadline_lag, MAX_GAME_DEADLINE_LAG);
+            set_proposer_env("MAX_GAME_DEADLINE_LAG_SECONDS", "2419200");
+            assert_eq!(ProposerConfig::from_env(None).unwrap().max_game_deadline_lag, 2_419_200);
+            remove_proposer_env("MAX_GAME_DEADLINE_LAG_SECONDS");
+            assert_eq!(config.max_stdin_bytes.get(), 1_610_612_736);
+            set_proposer_env("MAX_STDIN_BYTES", "2147483648");
+            assert_eq!(ProposerConfig::from_env(None).unwrap().max_stdin_bytes.get(), 1 << 31);
+            for invalid in ["0", "2147483649"] {
+                set_proposer_env("MAX_STDIN_BYTES", invalid);
+                let err = ProposerConfig::from_env(None).unwrap_err().to_string();
+                assert!(
+                    err.contains("max stdin bytes must be between 1 and 2147483648"),
+                    "unexpected: {err}"
+                );
+            }
+            remove_proposer_env("MAX_STDIN_BYTES");
+            assert_eq!(config.testing_max_range_chains, None);
+            set_proposer_env("TESTING_MAX_RANGE_CHAINS", "1");
+            assert_eq!(
+                ProposerConfig::from_env(None).unwrap().testing_max_range_chains,
+                NonZeroUsize::new(1)
+            );
+            set_proposer_env("PROOF_PROVIDER", "network");
+            let err = ProposerConfig::from_env(None).unwrap_err().to_string();
+            assert!(err.contains("is testing only"), "unexpected: {err}");
+            set_proposer_env("PROOF_PROVIDER", "mock");
+            set_proposer_env("TESTING_MAX_RANGE_CHAINS", "0");
+            let err = ProposerConfig::from_env(None).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid OP_ZK_PROPOSER_TESTING_MAX_RANGE_CHAINS"),
+                "unexpected: {err}"
+            );
+            remove_proposer_env("TESTING_MAX_RANGE_CHAINS");
             assert_eq!(config.range_split_count.to_usize(), 16);
             set_proposer_env("RANGE_SPLIT_COUNT", "128");
-            assert_eq!(ProposerConfig::from_env().unwrap().range_split_count.to_usize(), 128);
+            assert_eq!(ProposerConfig::from_env(None).unwrap().range_split_count.to_usize(), 128);
             set_proposer_env("RANGE_SPLIT_COUNT", "129");
-            let err = ProposerConfig::from_env().unwrap_err().to_string();
+            let err = ProposerConfig::from_env(None).unwrap_err().to_string();
             assert!(err.contains("range splits must be between 1 and 128"), "unexpected: {err}");
             assert_eq!(config.max_concurrent_defense_tasks.get(), 8);
             assert!(!config.fast_finality_mode);
@@ -842,10 +1393,11 @@ mod tests {
             assert_eq!(config.proof_provider_config.max_price_per_pgu, None);
         }
 
-        /// Zero disables the explicit SPN price ceiling while positive values
-        /// are preserved. Safe under nextest's process-per-test model.
+        /// Zero disables the explicit SPN price ceiling while positive values are preserved.
         #[test]
+        #[serial]
         fn max_price_per_pgu_zero_disables_explicit_ceiling() {
+            clear_proposer_env();
             set_proposer_env("MAX_PRICE_PER_PGU", "0");
             assert_eq!(ProofProviderConfig::from_env().unwrap().max_price_per_pgu, None);
 
@@ -856,11 +1408,11 @@ mod tests {
             );
         }
 
-        /// A zero defense cap would silently disable defense entirely;
-        /// `NonZeroU64` parsing rejects it at startup. Safe under nextest's
-        /// process-per-test model; env mutation is `unsafe` on edition 2024.
+        /// Pins startup rejection of a zero `MAX_CONCURRENT_DEFENSE_TASKS`.
         #[test]
+        #[serial]
         fn zero_defense_cap_is_rejected() {
+            clear_proposer_env();
             set_proposer_env("L1_RPC", "http://127.0.0.1:8545");
             set_proposer_env("SUPERROOT_RPCS", "http://127.0.0.1:9545");
             set_proposer_env("FACTORY_ADDRESS", "0x000000000000000000000000000000000000dEaD");
@@ -869,17 +1421,115 @@ mod tests {
             set_proposer_env("L2_RPCS", "http://127.0.0.1:8646");
             set_proposer_env("L1_BEACON_RPC", "http://127.0.0.1:5052");
             set_proposer_env("MAX_CONCURRENT_DEFENSE_TASKS", "0");
-            let err = ProposerConfig::from_env().unwrap_err().to_string();
+            let err = ProposerConfig::from_env(None).unwrap_err().to_string();
             assert!(
-                err.contains("KONA_SP1_PROPOSER_MAX_CONCURRENT_DEFENSE_TASKS"),
+                err.contains("OP_ZK_PROPOSER_MAX_CONCURRENT_DEFENSE_TASKS"),
                 "unexpected error: {err}"
             );
         }
 
-        /// Zero SPN timeouts prevent useful polling. Safe under nextest's
-        /// process-per-test model.
+        /// A zero interval would plan every game at its parent's timestamp.
         #[test]
+        #[serial]
+        fn zero_proposal_interval_is_rejected() {
+            clear_proposer_env();
+            set_required_mock_env();
+            set_proposer_env("PROPOSAL_INTERVAL_SECONDS", "0");
+            let err = ProposerConfig::from_env(None).unwrap_err().to_string();
+            assert!(
+                err.contains("OP_ZK_PROPOSER_PROPOSAL_INTERVAL_SECONDS"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn max_proposal_span_intervals_defaults_to_four_and_rejects_zero() {
+            clear_proposer_env();
+            set_required_mock_env();
+            assert_eq!(
+                ProposerConfig::from_env(None).unwrap().max_proposal_span_intervals.get(),
+                4
+            );
+            set_proposer_env("MAX_PROPOSAL_SPAN_INTERVALS", "1");
+            assert_eq!(
+                ProposerConfig::from_env(None).unwrap().max_proposal_span_intervals.get(),
+                1
+            );
+            set_proposer_env("MAX_PROPOSAL_SPAN_INTERVALS", "0");
+            assert!(ProposerConfig::from_env(None).is_err());
+            remove_proposer_env("MAX_PROPOSAL_SPAN_INTERVALS");
+        }
+
+        fn set_required_mock_env() {
+            set_proposer_env("L1_RPC", "http://127.0.0.1:8545");
+            set_proposer_env("SUPERROOT_RPCS", "http://127.0.0.1:9545");
+            set_proposer_env("FACTORY_ADDRESS", "0x000000000000000000000000000000000000dEaD");
+            set_proposer_env("PRESTATES_URL", "file:///tmp/prestates");
+            set_proposer_env("PROOF_PROVIDER", "mock");
+            set_proposer_env("L2_RPCS", "http://127.0.0.1:8646");
+            set_proposer_env("L1_BEACON_RPC", "http://127.0.0.1:5052");
+        }
+
+        /// Pins the log request defaults and their overrides.
+        #[test]
+        #[serial]
+        fn log_settings_request_defaults_and_overrides() {
+            clear_proposer_env();
+            let config = ProofProviderConfig::from_env().unwrap();
+            assert_eq!(config.log_gas_limit, 100_000_000_000);
+            assert_eq!(config.log_cycle_limit, 1_000_000_000_000);
+            assert_eq!(config.log_proof_strategy, FulfillmentStrategy::Auction);
+
+            set_proposer_env("LOG_GAS_LIMIT", "5");
+            set_proposer_env("LOG_CYCLE_LIMIT", "6");
+            set_proposer_env("LOG_PROOF_STRATEGY", "reserved");
+            let config = ProofProviderConfig::from_env().unwrap();
+            assert_eq!(config.log_gas_limit, 5);
+            assert_eq!(config.log_cycle_limit, 6);
+            assert_eq!(config.log_proof_strategy, FulfillmentStrategy::Reserved);
+        }
+
+        /// Pins the table default, the receipts opt-out, and an unknown path.
+        #[test]
+        #[serial]
+        fn log_settings_path() {
+            clear_proposer_env();
+            set_required_mock_env();
+            let config = ProposerConfig::from_env(None).unwrap();
+            assert_eq!(config.log_path, LogPath::Table);
+
+            set_proposer_env("LOG_PATH", "Receipts");
+            let config = ProposerConfig::from_env(None).unwrap();
+            assert_eq!(config.log_path, LogPath::Receipts);
+
+            set_proposer_env("LOG_PATH", "sometimes");
+            let err = ProposerConfig::from_env(None).unwrap_err().to_string();
+            assert!(err.contains("OP_ZK_PROPOSER_LOG_PATH"), "unexpected error: {err}");
+        }
+
+        /// Pins a startup error for a log strategy in another network mode.
+        #[test]
+        #[serial]
+        fn log_strategy_must_match_network_mode() {
+            clear_proposer_env();
+            let mut config = ProofProviderConfig::from_env().unwrap();
+            assert_eq!(config.network_mode().unwrap(), NetworkMode::Mainnet);
+
+            config.log_proof_strategy = FulfillmentStrategy::Reserved;
+            let err = format!("{:#}", config.network_mode().unwrap_err());
+            assert!(err.contains("OP_ZK_PROPOSER_LOG_PROOF_STRATEGY"), "unexpected error: {err}");
+
+            config.range_proof_strategy = FulfillmentStrategy::Reserved;
+            config.agg_proof_strategy = FulfillmentStrategy::Hosted;
+            assert_eq!(config.network_mode().unwrap(), NetworkMode::Reserved);
+        }
+
+        /// Pins startup rejection of each zero SPN timeout.
+        #[test]
+        #[serial]
         fn zero_spn_timeouts_are_rejected() {
+            clear_proposer_env();
             set_proposer_env("L1_RPC", "http://127.0.0.1:8545");
             set_proposer_env("SUPERROOT_RPCS", "http://127.0.0.1:9545");
             set_proposer_env("FACTORY_ADDRESS", "0x000000000000000000000000000000000000dEaD");
@@ -889,10 +1539,10 @@ mod tests {
             set_proposer_env("L1_BEACON_RPC", "http://127.0.0.1:5052");
             for var in ["SP1_TIMEOUT_SECONDS", "NETWORK_CALLS_TIMEOUT", "AUCTION_TIMEOUT"] {
                 set_proposer_env(var, "0");
-                let err = ProposerConfig::from_env().unwrap_err().to_string();
+                let err = ProposerConfig::from_env(None).unwrap_err().to_string();
                 let name = env_var(var);
                 assert!(err.contains(&name), "expected {name} rejection, got: {err}");
-                unsafe { env::remove_var(name) };
+                remove_proposer_env(var);
             }
         }
     }

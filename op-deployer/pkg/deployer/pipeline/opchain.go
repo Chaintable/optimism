@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"strings"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/addresses"
 	"github.com/ethereum-optimism/optimism/op-service/jsonutil"
@@ -11,8 +12,9 @@ import (
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/opcm"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/standard"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/state"
-	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/upgrade/embedded"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/holiman/uint256"
 )
 
 // OPChainDeploymentResult must be obtained from ExecuteOPChainDeployment.
@@ -20,13 +22,12 @@ type OPChainDeploymentResult struct {
 	chainID         common.Hash
 	contracts       addresses.OpChainContracts
 	outputContracts addresses.OpChainContracts
-	readback        opcm.ReadImplementationAddressesOutput
 	initialized     bool
 }
 
 // Contracts returns the addresses emitted by DeployOPChain, matching the set
 // recorded by prepare. RecordOPChainDeployment uses a separate set whose dispute
-// game implementations are replaced with addresses read back from their proxies.
+// game implementations are the ones the OPCM installs.
 func (r OPChainDeploymentResult) Contracts() addresses.OpChainContracts {
 	return r.outputContracts
 }
@@ -44,26 +45,39 @@ func DeployOPChain(env *Env, intent *state.Intent, st *state.State, chainID comm
 		return fmt.Errorf("failed to get chain intent: %w", err)
 	}
 
+	settlementID, private, err := PrivateChainSettlement(intent, thisIntent)
+	if err != nil {
+		return err
+	}
+	if private {
+		if err := reuseSettlementContracts(st, chainID, settlementID); err != nil {
+			return err
+		}
+		lgr.Info("opchain deployment not needed, the private chain shares its settlement chain's L1 contracts", "settlement", settlementID.Hex())
+		return nil
+	}
+
 	dci, err := makeDCI(intent, thisIntent, chainID, st)
 	if err != nil {
 		return fmt.Errorf("error making deploy OP chain input: %w", err)
 	}
 
-	result, err := ExecuteOPChainDeployment(env, st, chainID, dci)
+	result, err := ExecuteOPChainDeployment(env, st, chainID, dci, st.ImplementationsDeployment)
 	if err != nil {
 		return err
 	}
-	// Record in memory. The stage runner persists state after its broadcast succeeds.
+	// Record in memory. The stage runner writes the state after the stage succeeds.
 	return RecordOPChainDeployment(st, result)
 }
 
-// ExecuteOPChainDeployment runs the deployment without recording state.
-// Script-host execution queues transactions. Forge broadcasts directly.
+// ExecuteOPChainDeployment runs the deployment without recording state. impls are the
+// implementations of the OPCM in dci. It sends the deployment's transactions before it returns.
 func ExecuteOPChainDeployment(
 	env *Env,
 	st *state.State,
 	chainID common.Hash,
 	dci opcm.DeployOPChainInput,
+	impls *addresses.ImplementationsContracts,
 ) (OPChainDeploymentResult, error) {
 	var result OPChainDeploymentResult
 	if dci.L2ChainId == nil {
@@ -75,6 +89,9 @@ func ExecuteOPChainDeployment(
 			dci.L2ChainId,
 			chainID.Big(),
 		)
+	}
+	if impls == nil || impls.OpcmV2Impl != dci.Opcm || impls.MipsImpl == (common.Address{}) {
+		return result, fmt.Errorf("the implementations of OPCM %s are unknown", dci.Opcm)
 	}
 
 	lgr := env.Logger.New("stage", "deploy-opchain")
@@ -88,90 +105,28 @@ func ExecuteOPChainDeployment(
 		}
 	}
 
-	var dco opcm.DeployOPChainOutput
-	var err error
-	if env.UseForge {
-		lgr.Info("using Forge for DeployOPChain")
-		forgeEnv := &opcm.ForgeEnv{
-			Client:     env.ForgeClient,
-			Context:    env.Context,
-			L1RPCUrl:   env.L1RPCUrl,
-			PrivateKey: env.PrivateKey,
-		}
-		dco, err = opcm.DeployOPChainViaForge(forgeEnv, dci)
-		if err != nil {
-			return result, err
-		}
-	} else {
-		dco, err = env.Scripts.DeployOPChain.Run(dci)
-		if err != nil {
-			return result, fmt.Errorf("error deploying OP chain: %w", err)
-		}
+	dco, err := opcm.DeployOPChain(env.Forge, dci)
+	if err != nil {
+		return result, err
 	}
 
-	return readOPChainDeployment(env, chainID, OpChainContractsFromDeployOutput(dco), dci.Opcm)
+	return ReconcileOPChainDeployment(chainID, OpChainContractsFromDeployOutput(dco), impls), nil
 }
 
-// ReconcileOPChainDeployment reads the implementation addresses needed to
-// produce the same recorded state as a freshly receipted deployment.
+// ReconcileOPChainDeployment returns the result that a freshly receipted deployment of contracts
+// records, given the implementations of its OPCM. OPCM.deploy points the proxies of the chain at
+// those implementations.
 func ReconcileOPChainDeployment(
-	env *Env,
 	chainID common.Hash,
-	expected addresses.OpChainContracts,
-	pinnedOPCM common.Address,
-) (OPChainDeploymentResult, error) {
-	return readOPChainDeployment(env, chainID, expected, pinnedOPCM)
-}
-
-func readOPChainDeployment(
-	env *Env,
-	chainID common.Hash,
-	outputContracts addresses.OpChainContracts,
-	pinnedOPCM common.Address,
-) (OPChainDeploymentResult, error) {
-	readInput := opcm.ReadImplementationAddressesInput{
-		AddressManager:                    outputContracts.AddressManagerImpl,
-		L1ERC721BridgeProxy:               outputContracts.L1Erc721BridgeProxy,
-		SystemConfigProxy:                 outputContracts.SystemConfigProxy,
-		OptimismMintableERC20FactoryProxy: outputContracts.OptimismMintableErc20FactoryProxy,
-		L1StandardBridgeProxy:             outputContracts.L1StandardBridgeProxy,
-		OptimismPortalProxy:               outputContracts.OptimismPortalProxy,
-		DisputeGameFactoryProxy:           outputContracts.DisputeGameFactoryProxy,
-		Opcm:                              pinnedOPCM,
-	}
-
-	var impls opcm.ReadImplementationAddressesOutput
-	var err error
-	if env.UseForge {
-		env.Logger.Info("using Forge for ReadImplementationAddresses", "stage", "deploy-opchain")
-		forgeEnv := &opcm.ForgeEnv{
-			Client:   env.ForgeClient,
-			Context:  env.Context,
-			L1RPCUrl: env.L1RPCUrl,
-		}
-		impls, err = opcm.ReadImplementationAddressesViaForge(forgeEnv, readInput)
-		if err != nil {
-			return OPChainDeploymentResult{}, err
-		}
-	} else {
-		readImplementations, err := opcm.NewReadImplementationAddressesScript(env.L1ScriptHost)
-		if err != nil {
-			return OPChainDeploymentResult{}, fmt.Errorf("failed to load ReadImplementationAddresses script: %w", err)
-		}
-
-		impls, err = readImplementations.Run(readInput)
-		if err != nil {
-			return OPChainDeploymentResult{}, fmt.Errorf("failed to run ReadImplementationAddresses script: %w", err)
-		}
-	}
-
+	contracts addresses.OpChainContracts,
+	impls *addresses.ImplementationsContracts,
+) OPChainDeploymentResult {
 	return OPChainDeploymentResult{
 		chainID:         chainID,
-		contracts:       chainContractsForRecordedState(impls, outputContracts),
-		outputContracts: outputContracts,
-		readback:        impls,
+		contracts:       chainContractsForRecordedState(impls, contracts),
+		outputContracts: contracts,
 		initialized:     true,
-	}, nil
+	}
 }
 
 // RecordOPChainDeployment updates in-memory state and is safe to repeat.
@@ -181,32 +136,6 @@ func RecordOPChainDeployment(st *state.State, result OPChainDeploymentResult) er
 	}
 
 	st.SetChainContracts(result.chainID, result.contracts, true)
-
-	// Continuation deployments may reference an existing OPCM without carrying
-	// its implementation addresses in state. Full apply deployments do carry
-	// them, so refresh the recorded addresses only when that record exists.
-	if st.ImplementationsDeployment != nil {
-		impls := result.readback
-		st.ImplementationsDeployment.DelayedWethImpl = impls.DelayedWETH
-		st.ImplementationsDeployment.OptimismPortalImpl = impls.OptimismPortal
-		st.ImplementationsDeployment.EthLockboxImpl = impls.EthLockbox
-		st.ImplementationsDeployment.SystemConfigImpl = impls.SystemConfig
-		st.ImplementationsDeployment.AnchorStateRegistryImpl = impls.AnchorStateRegistry
-		st.ImplementationsDeployment.L1CrossDomainMessengerImpl = impls.L1CrossDomainMessenger
-		st.ImplementationsDeployment.L1Erc721BridgeImpl = impls.L1ERC721Bridge
-		st.ImplementationsDeployment.L1StandardBridgeImpl = impls.L1StandardBridge
-		st.ImplementationsDeployment.OptimismMintableErc20FactoryImpl = impls.OptimismMintableERC20Factory
-		st.ImplementationsDeployment.DisputeGameFactoryImpl = impls.DisputeGameFactory
-		st.ImplementationsDeployment.MipsImpl = impls.MipsSingleton
-		st.ImplementationsDeployment.PreimageOracleImpl = impls.PreimageOracleSingleton
-		st.ImplementationsDeployment.FaultDisputeGameImpl = impls.FaultDisputeGame
-		st.ImplementationsDeployment.PermissionedDisputeGameImpl = impls.PermissionedDisputeGame
-		st.ImplementationsDeployment.ZkDisputeGameImpl = impls.ZkDisputeGame
-		st.ImplementationsDeployment.SP1PlonkAdapterImpl = impls.SP1PlonkAdapter
-		st.ImplementationsDeployment.OpcmStandardValidatorImpl = impls.OpcmStandardValidator
-		st.ImplementationsDeployment.SuperFaultDisputeGameImpl = impls.SuperFaultDisputeGame
-		st.ImplementationsDeployment.SuperPermissionedDisputeGameImpl = impls.SuperPermissionedDisputeGame
-	}
 	return nil
 }
 
@@ -215,16 +144,44 @@ func RecordOPChainDeployment(st *state.State, result OPChainDeploymentResult) er
 func ResolveChainProofParams(intent *state.Intent, chain *state.ChainIntent) (state.ChainProofParams, error) {
 	return jsonutil.MergeJSON(
 		state.ChainProofParams{
-			DisputeGameType:         standard.DisputeGameType,
-			DisputeAbsolutePrestate: standard.DisputeAbsolutePrestate,
-			DisputeMaxGameDepth:     standard.DisputeMaxGameDepth,
-			DisputeSplitDepth:       standard.DisputeSplitDepth,
-			DisputeClockExtension:   standard.DisputeClockExtension,
-			DisputeMaxClockDuration: standard.DisputeMaxClockDuration,
+			DisputeGameType:                 standard.DisputeGameType,
+			DisputeAbsolutePrestate:         standard.DisputeAbsolutePrestate,
+			DisputeMaxGameDepth:             standard.DisputeMaxGameDepth,
+			DisputeSplitDepth:               standard.DisputeSplitDepth,
+			DisputeClockExtension:           standard.DisputeClockExtension,
+			DisputeMaxClockDuration:         standard.DisputeMaxClockDuration,
+			ProofMaturityDelaySeconds:       standard.ProofMaturityDelaySeconds,
+			DisputeGameFinalityDelaySeconds: standard.DisputeGameFinalityDelaySeconds,
+			WithdrawalDelaySeconds:          standard.WithdrawalDelaySeconds,
 		},
 		intent.GlobalDeployOverrides,
 		chain.DeployOverrides,
 	)
+}
+
+// ResolveZKChallengerBond returns the challenger bond of an initial ZK_DISPUTE_GAME deployment,
+// which the zkGameChallengerBond deploy override must set. Other game types do not read the
+// override and get zero. The override is not a ChainProofParams field: additional dispute games
+// embed that struct and take their bond from zkDisputeGame.challengerBond.
+func ResolveZKChallengerBond(intent *state.Intent, chain *state.ChainIntent, gameType uint32) (*big.Int, error) {
+	if opcm.GameType(gameType) != opcm.GameTypeZKDisputeGame {
+		return new(big.Int), nil
+	}
+	override, err := jsonutil.MergeJSON(
+		struct {
+			Bond hexutil.U256 `json:"zkGameChallengerBond"`
+		}{},
+		intent.GlobalDeployOverrides,
+		chain.DeployOverrides,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("invalid zkGameChallengerBond deploy override: %w", err)
+	}
+	bond := (*uint256.Int)(&override.Bond).ToBig()
+	if bond.Sign() == 0 {
+		return nil, fmt.Errorf("ZK_DISPUTE_GAME requires a non-zero zkGameChallengerBond deploy override")
+	}
+	return bond, nil
 }
 
 // ResolvePreparedGameType returns the initial game type recorded by prepare after
@@ -249,15 +206,17 @@ func ResolvePreparedGameType(chain *state.ChainIntent, chainState *state.ChainSt
 }
 
 func initialGameTypeName(gameType uint32) string {
-	switch embedded.GameType(gameType) {
-	case embedded.GameTypePermissionedCannon:
+	switch opcm.GameType(gameType) {
+	case opcm.GameTypePermissionedCannon:
 		return "PERMISSIONED_CANNON"
-	case embedded.GameTypeSuperPermissioned:
+	case opcm.GameTypeSuperPermissioned:
 		return "SUPER_PERMISSIONED"
-	case embedded.GameTypeCannonKona:
+	case opcm.GameTypeCannonKona:
 		return "CANNON_KONA"
-	case embedded.GameTypeSuperCannonKona:
+	case opcm.GameTypeSuperCannonKona:
 		return "SUPER_CANNON_KONA"
+	case opcm.GameTypeZKDisputeGame:
+		return "ZK_DISPUTE_GAME"
 	default:
 		return "UNKNOWN"
 	}
@@ -269,11 +228,14 @@ type InitialDeployRequirements struct {
 	RequiresPrestate bool
 }
 
-// IsSuperGameType reports whether the given dispute game type is SUPER_CANNON_KONA.
-// SUPER_PERMISSIONED is deliberately excluded as it's a derived fallback and
-// can never appear here as a chain's resolved DisputeGameType.
+// IsSuperGameType reports whether the initial game uses a super root.
 func IsSuperGameType(gameType uint32) bool {
-	return embedded.GameType(gameType) == embedded.GameTypeSuperCannonKona
+	switch opcm.GameType(gameType) {
+	case opcm.GameTypeSuperCannonKona, opcm.GameTypeSuperPermissioned, opcm.GameTypeZKDisputeGame:
+		return true
+	default:
+		return false
+	}
 }
 
 // DeploymentUsesSuperRoots reports whether the starting anchors are SuperV1 roots over the
@@ -295,31 +257,29 @@ func DeploymentUsesSuperRoots(intent *state.Intent, st *state.State) (bool, erro
 	return false, nil
 }
 
-// ValidateInitialGameTypeSet rejects a mix of CANNON_KONA and
-// SUPER_CANNON_KONA initial games.
+// ValidateInitialGameTypeSet rejects an intent with more than one permissionless initial game
+// type. The flag and the global override of the prestate stage commit one selected prestate to
+// every chain that needs one, and a Kona prestate is not a ZK verification key.
 func ValidateInitialGameTypeSet(gameTypes []uint32) error {
-	hasCannonKona := false
-	hasSuperCannonKona := false
+	var permissionless opcm.GameType
+	found := false
 	for _, gameType := range gameTypes {
-		switch embedded.GameType(gameType) {
-		case embedded.GameTypeCannonKona:
-			hasCannonKona = true
-		case embedded.GameTypeSuperCannonKona:
-			hasSuperCannonKona = true
+		switch t := opcm.GameType(gameType); t {
+		case opcm.GameTypeCannonKona, opcm.GameTypeSuperCannonKona, opcm.GameTypeZKDisputeGame:
+			if found && t != permissionless {
+				return fmt.Errorf("an intent can have only one permissionless initial game type (CANNON_KONA, SUPER_CANNON_KONA or ZK_DISPUTE_GAME)")
+			}
+			permissionless, found = t, true
 		}
-	}
-
-	if hasCannonKona && hasSuperCannonKona {
-		return fmt.Errorf("an intent cannot mix CANNON_KONA and SUPER_CANNON_KONA initial games")
 	}
 	return nil
 }
 
 func ValidateInitialGameTypeForOPCM(gameType uint32, requireSuperGame bool, opcmAddr common.Address) error {
 	var isSuperGame bool
-	switch embedded.GameType(gameType) {
-	case embedded.GameTypePermissionedCannon, embedded.GameTypeCannonKona:
-	case embedded.GameTypeSuperPermissioned, embedded.GameTypeSuperCannonKona:
+	switch opcm.GameType(gameType) {
+	case opcm.GameTypePermissionedCannon, opcm.GameTypeCannonKona:
+	case opcm.GameTypeSuperPermissioned, opcm.GameTypeSuperCannonKona, opcm.GameTypeZKDisputeGame:
 		isSuperGame = true
 	default:
 		return fmt.Errorf("unsupported initial dispute game type %d", gameType)
@@ -328,31 +288,32 @@ func ValidateInitialGameTypeForOPCM(gameType uint32, requireSuperGame bool, opcm
 		return nil
 	}
 
-	permissionless, permissioned := embedded.GameTypeCannonKona, embedded.GameTypePermissionedCannon
+	accepted := []opcm.GameType{opcm.GameTypeCannonKona, opcm.GameTypePermissionedCannon}
 	enabled := "disabled"
 	if requireSuperGame {
-		permissionless, permissioned = embedded.GameTypeSuperCannonKona, embedded.GameTypeSuperPermissioned
+		accepted = []opcm.GameType{opcm.GameTypeSuperCannonKona, opcm.GameTypeZKDisputeGame, opcm.GameTypeSuperPermissioned}
 		enabled = "enabled"
 	}
+	acceptedNames := make([]string, len(accepted))
+	for i, acceptedType := range accepted {
+		acceptedNames[i] = fmt.Sprintf("%s (%d)", initialGameTypeName(uint32(acceptedType)), acceptedType)
+	}
 	return fmt.Errorf(
-		"initial dispute game type %s (%d) is not deployable by the OPCM at %s: it has SUPER_ROOT_GAMES_MIGRATION %s, which accepts only %s (%d) or %s (%d)",
+		"initial dispute game type %s (%d) is not deployable by the OPCM at %s: it has SUPER_ROOT_GAMES_MIGRATION %s, which accepts only %s",
 		initialGameTypeName(gameType),
 		gameType,
 		opcmAddr,
 		enabled,
-		initialGameTypeName(uint32(permissionless)),
-		permissionless,
-		initialGameTypeName(uint32(permissioned)),
-		permissioned,
+		strings.Join(acceptedNames, " or "),
 	)
 }
 
 // ResolveInitialDeployRequirements returns requirements for a supported initial game type.
 func ResolveInitialDeployRequirements(gameType uint32) (InitialDeployRequirements, error) {
-	switch embedded.GameType(gameType) {
-	case embedded.GameTypePermissionedCannon, embedded.GameTypeSuperPermissioned:
+	switch opcm.GameType(gameType) {
+	case opcm.GameTypePermissionedCannon, opcm.GameTypeSuperPermissioned:
 		return InitialDeployRequirements{}, nil
-	case embedded.GameTypeCannonKona, embedded.GameTypeSuperCannonKona:
+	case opcm.GameTypeCannonKona, opcm.GameTypeSuperCannonKona, opcm.GameTypeZKDisputeGame:
 		return InitialDeployRequirements{
 			Permissionless:   true,
 			RequiresPrestate: true,
@@ -402,6 +363,10 @@ func BuildContinuationDCI(chainID common.Hash, st *state.State) (opcm.DeployOPCh
 	if err != nil {
 		return opcm.DeployOPChainInput{}, fmt.Errorf("error merging prepared proof params: %w", err)
 	}
+	zkChallengerBond, err := ResolveZKChallengerBond(prepared.Intent, thisIntent, proofParams.DisputeGameType)
+	if err != nil {
+		return opcm.DeployOPChainInput{}, err
+	}
 	preparedGameType, err := ResolvePreparedGameType(thisIntent, chainState, proofParams.DisputeGameType)
 	if err != nil {
 		return opcm.DeployOPChainInput{}, err
@@ -431,7 +396,7 @@ func BuildContinuationDCI(chainID common.Hash, st *state.State) (opcm.DeployOPCh
 	}
 
 	startingAnchorRoot := opcm.DefaultStartingAnchorProposal()
-	if requirements.Permissionless {
+	if requirements.Permissionless || chainState.StartingAnchorRoot != nil {
 		if chainState.StartingAnchorRoot == nil || chainState.StartingAnchorRoot.Root == (common.Hash{}) {
 			return opcm.DeployOPChainInput{}, fmt.Errorf(
 				"chain %s has no valid starting anchor proposal committed. Rerun the proposal-producing stage",
@@ -475,6 +440,7 @@ func BuildContinuationDCI(chainID common.Hash, st *state.State) (opcm.DeployOPCh
 		thisIntent.GasLimit,
 		startingAnchorRoot,
 		thisIntent,
+		zkChallengerBond,
 	), nil
 }
 
@@ -507,6 +473,7 @@ func makeDCI(intent *state.Intent, thisIntent *state.ChainIntent, chainID common
 		thisIntent.GasLimit,
 		opcm.DefaultStartingAnchorProposal(),
 		thisIntent,
+		new(big.Int), // ZK_DISPUTE_GAME is permissionless, and apply stops above for those.
 	), nil
 }
 
@@ -520,47 +487,55 @@ func BuildDeployOPChainInput(
 	gasLimit uint64,
 	startingAnchorRoot opcm.Proposal,
 	chain *state.ChainIntent,
+	zkChallengerBond *big.Int,
 ) opcm.DeployOPChainInput {
 	if gasLimit == 0 {
 		gasLimit = standard.GasLimit
 	}
 
 	var cannonAbsolutePrestate common.Hash
-	switch embedded.GameType(proofParams.DisputeGameType) {
-	case embedded.GameTypeCannonKona:
+	switch opcm.GameType(proofParams.DisputeGameType) {
+	case opcm.GameTypeCannonKona:
 		cannonAbsolutePrestate = opcm.PermissionedCannonFallbackPrestatePlaceholder
-	case embedded.GameTypeSuperCannonKona, embedded.GameTypeSuperPermissioned:
+	case opcm.GameTypeSuperCannonKona, opcm.GameTypeSuperPermissioned, opcm.GameTypeZKDisputeGame:
 		cannonAbsolutePrestate = common.Hash{}
-	case embedded.GameTypePermissionedCannon:
+	case opcm.GameTypePermissionedCannon:
 		cannonAbsolutePrestate = proofParams.DisputeAbsolutePrestate
 	}
 
 	return opcm.DeployOPChainInput{
-		OpChainProxyAdminOwner:       roles.L1ProxyAdminOwner,
-		SystemConfigOwner:            roles.SystemConfigOwner,
-		Batcher:                      roles.Batcher,
-		UnsafeBlockSigner:            roles.UnsafeBlockSigner,
-		Proposer:                     roles.Proposer,
-		Challenger:                   roles.Challenger,
-		BasefeeScalar:                standard.BasefeeScalar,
-		BlobBaseFeeScalar:            standard.BlobBaseFeeScalar,
-		L2ChainId:                    l2ChainID.Big(),
-		Opcm:                         opcmAddr,
-		SaltMixer:                    saltMixer,
-		GasLimit:                     gasLimit,
-		DisputeGameType:              proofParams.DisputeGameType,
-		DisputeAbsolutePrestate:      proofParams.DisputeAbsolutePrestate,
-		StartingAnchorRoot:           startingAnchorRoot,
-		CannonAbsolutePrestate:       cannonAbsolutePrestate,
-		DisputeMaxGameDepth:          new(big.Int).SetUint64(proofParams.DisputeMaxGameDepth),
-		DisputeSplitDepth:            new(big.Int).SetUint64(proofParams.DisputeSplitDepth),
-		DisputeClockExtension:        proofParams.DisputeClockExtension,   // 3 hours (input in seconds)
-		DisputeMaxClockDuration:      proofParams.DisputeMaxClockDuration, // 3.5 days (input in seconds)
-		AllowCustomDisputeParameters: proofParams.DangerouslyAllowCustomDisputeParameters,
-		OperatorFeeScalar:            chain.OperatorFeeScalar,
-		OperatorFeeConstant:          chain.OperatorFeeConstant,
-		SuperchainConfig:             superchainConfig,
-		UseCustomGasToken:            chain.IsCustomGasTokenEnabled(),
+		OpChainProxyAdminOwner:          roles.L1ProxyAdminOwner,
+		SystemConfigOwner:               roles.SystemConfigOwner,
+		Batcher:                         roles.Batcher,
+		UnsafeBlockSigner:               roles.UnsafeBlockSigner,
+		Proposer:                        roles.Proposer,
+		Challenger:                      roles.Challenger,
+		BasefeeScalar:                   standard.BasefeeScalar,
+		BlobBaseFeeScalar:               standard.BlobBaseFeeScalar,
+		L2ChainId:                       l2ChainID.Big(),
+		Opcm:                            opcmAddr,
+		SaltMixer:                       saltMixer,
+		GasLimit:                        gasLimit,
+		DisputeGameType:                 proofParams.DisputeGameType,
+		DisputeAbsolutePrestate:         proofParams.DisputeAbsolutePrestate,
+		StartingAnchorRoot:              startingAnchorRoot,
+		CannonAbsolutePrestate:          cannonAbsolutePrestate,
+		DisputeMaxGameDepth:             new(big.Int).SetUint64(proofParams.DisputeMaxGameDepth),
+		DisputeSplitDepth:               new(big.Int).SetUint64(proofParams.DisputeSplitDepth),
+		DisputeClockExtension:           proofParams.DisputeClockExtension,   // 3 hours (input in seconds)
+		DisputeMaxClockDuration:         proofParams.DisputeMaxClockDuration, // 3.5 days (input in seconds)
+		AllowCustomDisputeParameters:    proofParams.DangerouslyAllowCustomDisputeParameters,
+		ZkMaxChallengeDuration:          standard.ZKGameMaxChallengeDuration,
+		ZkMaxProveDuration:              standard.ZKGameMaxProveDuration,
+		ZkChallengerBond:                zkChallengerBond,
+		OperatorFeeScalar:               chain.OperatorFeeScalar,
+		OperatorFeeConstant:             chain.OperatorFeeConstant,
+		SuperchainConfig:                superchainConfig,
+		UseCustomGasToken:               chain.IsCustomGasTokenEnabled(),
+		ProofMaturityDelaySeconds:       new(big.Int).SetUint64(proofParams.ProofMaturityDelaySeconds),
+		DisputeGameFinalityDelaySeconds: new(big.Int).SetUint64(proofParams.DisputeGameFinalityDelaySeconds),
+		WithdrawalDelaySeconds:          new(big.Int).SetUint64(proofParams.WithdrawalDelaySeconds),
+		BridgeHook:                      chain.GetBridgeHook(),
 	}
 }
 
@@ -586,14 +561,14 @@ func OpChainContractsFromDeployOutput(dco opcm.DeployOPChainOutput) addresses.Op
 }
 
 func chainContractsForRecordedState(
-	impls opcm.ReadImplementationAddressesOutput,
+	impls *addresses.ImplementationsContracts,
 	opChainContracts addresses.OpChainContracts,
 ) addresses.OpChainContracts {
-	if (impls.PermissionedDisputeGame != common.Address{}) {
-		opChainContracts.PermissionedDisputeGameImpl = impls.PermissionedDisputeGame
+	if (impls.PermissionedDisputeGameImpl != common.Address{}) {
+		opChainContracts.PermissionedDisputeGameImpl = impls.PermissionedDisputeGameImpl
 	}
-	if (impls.FaultDisputeGame != common.Address{}) {
-		opChainContracts.FaultDisputeGameImpl = impls.FaultDisputeGame
+	if (impls.FaultDisputeGameImpl != common.Address{}) {
+		opChainContracts.FaultDisputeGameImpl = impls.FaultDisputeGameImpl
 	}
 
 	return opChainContracts

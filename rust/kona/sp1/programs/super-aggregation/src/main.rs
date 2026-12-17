@@ -11,7 +11,11 @@ use kona_sp1_client_utils::super_root::{
 use sha2::{Digest, Sha256};
 
 /// Entrypoint to the super-aggregation program.
+///
+/// Installs no guest hash seed: this program creates no hash map (see `programs/foldhash-seeded`).
 pub fn main() {
+    println!("{}", kona_sp1_build_info::BUILD_MARKER);
+
     let inputs = sp1_zkvm::io::read::<SuperAggregationInputs>();
     let public_values = aggregate(&inputs, sp1_lib::verify::verify_sp1_proof)
         .expect("invalid super-aggregation inputs");

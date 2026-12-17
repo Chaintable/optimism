@@ -3,9 +3,10 @@ use crate::{
     InvalidCrossTx, OpPooledTransaction,
     interop_filter::{CROSS_L2_INBOX_ADDRESS, InteropTxValidatorError},
 };
-use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
+use alloy_consensus::{Header, SignableTransaction, TxEip1559, transaction::Recovered};
 use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_primitives::{Address, B256, Signature, TxKind, U256};
+use alloy_rpc_types_eth::erc4337::TransactionConditional;
 use op_alloy_rpc_types::SuperchainDAError;
 use reth_execution_types::{Chain, ExecutionOutcome};
 use reth_optimism_primitives::{OpBlock, OpPrimitives};
@@ -91,8 +92,20 @@ fn reorg_event() -> CanonStateNotification<OpPrimitives> {
 
 /// A minimal commit notification with a single default block.
 fn commit_event() -> CanonStateNotification<OpPrimitives> {
-    let block: RecoveredBlock<OpBlock> = Default::default();
-    let chain = Arc::new(Chain::new([block], ExecutionOutcome::default(), BTreeMap::new()));
+    commit_at(0, 0)
+}
+
+/// A commit notification whose new tip has the given number and timestamp.
+fn commit_at(number: u64, timestamp: u64) -> CanonStateNotification<OpPrimitives> {
+    let block = OpBlock {
+        header: Header { number, timestamp, ..Default::default() },
+        body: Default::default(),
+    };
+    let chain = Arc::new(Chain::new(
+        [RecoveredBlock::new_unhashed(block, vec![])],
+        ExecutionOutcome::default(),
+        BTreeMap::new(),
+    ));
     CanonStateNotification::Commit { new: chain }
 }
 
@@ -106,6 +119,7 @@ fn transient_failure() -> InvalidCrossTx {
     InvalidCrossTx::ValidationError(InteropTxValidatorError::QuorumNotReached {
         received: 0,
         required: 1,
+        cause: crate::interop_filter::NoQuorumCause::FilterUnavailable,
     })
 }
 
@@ -279,4 +293,111 @@ async fn sweep_retains_tx_on_transient_failure() {
         stale_interop_tx_survives_sweep(&filter, TransactionOrigin::External).await,
         "a transient/non-decisive verdict must NOT evict the tx"
     );
+}
+
+/// A commit of block 5 at timestamp 100 evicts a conditional tx whose bounds the next block would
+/// break, and keeps one that the next block can still include, for `External` and `Private` origin
+/// alike.
+#[rstest]
+#[case::block_number_max_at_tip(
+    TransactionConditional { block_number_max: Some(5), ..Default::default() },
+    false
+)]
+#[case::timestamp_max_at_tip(
+    TransactionConditional { timestamp_max: Some(100), ..Default::default() },
+    false
+)]
+#[case::max_at_next_block(
+    TransactionConditional {
+        block_number_max: Some(6),
+        timestamp_max: Some(101),
+        ..Default::default()
+    },
+    true
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_sweeps_conditional_tx(
+    #[case] conditional: TransactionConditional,
+    #[case] survives: bool,
+    #[values(TransactionOrigin::External, TransactionOrigin::Private)] origin: TransactionOrigin,
+) {
+    let pool = build_pool();
+    let tx = non_interop_pooled_tx().with_conditional(conditional);
+    let hash = *tx.hash();
+    pool.add_transaction(origin, tx).await.unwrap();
+
+    let events = futures_util::stream::iter(vec![commit_at(5, 100)]);
+    maintain_transaction_pool_conditional(pool.clone(), events).await;
+
+    assert_eq!(pool.get(&hash).is_some(), survives, "is the tx still pooled after the sweep");
+}
+
+/// Answers valid for every tx and records the inclusion timestamp it was asked about. Clones share
+/// the record.
+#[derive(Clone, Default)]
+struct ValidFilter {
+    queried_at: Arc<std::sync::Mutex<Option<u64>>>,
+}
+
+#[async_trait]
+impl InteropFilter for ValidFilter {
+    fn is_failsafe_enabled_cached(&self) -> bool {
+        false
+    }
+
+    async fn is_failsafe_enabled(&self) -> Result<bool, InteropTxValidatorError> {
+        Ok(false)
+    }
+
+    async fn revalidate_interop_txs<Tx>(
+        &self,
+        txs_to_revalidate: Vec<Tx>,
+        current_timestamp: u64,
+        _revalidation_window: u64,
+    ) -> Vec<InteropValidationResult<Tx>>
+    where
+        Tx: PoolTransaction + Send,
+    {
+        *self.queried_at.lock().unwrap() = Some(current_timestamp);
+        txs_to_revalidate.into_iter().map(InteropValidationResult::Valid).collect()
+    }
+}
+
+/// A commit of a block at `tip` revalidates a stale tx for the next block, at `tip + 1`, and
+/// refreshes its deadline from that same timestamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_revalidates_for_next_block() {
+    let tip = 1_000;
+    let pool = build_pool();
+    let tx = interop_pooled_tx();
+    let hash = *tx.hash();
+    tx.set_interop_deadline(tip + 30);
+    pool.add_transaction(TransactionOrigin::External, tx).await.unwrap();
+    let filter = ValidFilter::default();
+
+    let events = futures_util::stream::iter(vec![commit_at(5, tip)]);
+    maintain_transaction_pool_interop(pool.clone(), events, filter.clone()).await;
+
+    assert_eq!(*filter.queried_at.lock().unwrap(), Some(tip + 1));
+    let deadline = pool.get(&hash).expect("valid tx stays pooled").transaction.interop_deadline();
+    assert_eq!(deadline, Some(tip + 1 + CHECK_ACCESS_LIST_TIMEOUT_SECS));
+}
+
+/// A tx whose deadline is `tip + 1` cannot be included in any block after `tip`, so the commit of
+/// `tip` evicts it rather than revalidating it.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_evicts_tx_no_later_block_can_include() {
+    let tip = 1_000;
+    let pool = build_pool();
+    let tx = interop_pooled_tx();
+    let hash = *tx.hash();
+    tx.set_interop_deadline(tip + 1);
+    pool.add_transaction(TransactionOrigin::External, tx).await.unwrap();
+    let filter = ValidFilter::default();
+
+    let events = futures_util::stream::iter(vec![commit_at(5, tip)]);
+    maintain_transaction_pool_interop(pool.clone(), events, filter.clone()).await;
+
+    assert!(pool.get(&hash).is_none(), "a tx no later block can include must be evicted");
+    assert_eq!(*filter.queried_at.lock().unwrap(), None, "an evicted tx is not revalidated");
 }

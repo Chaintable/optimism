@@ -64,9 +64,8 @@ contract SystemConfig is ProxyAdminOwnedBase, OwnableUpgradeable, Reinitializabl
     ///         layout from the way that `solc` lays out storage. The `op-node` uses a storage
     ///         proof to fetch this value.
     /// @dev    NOTE: this value will be migrated to another storage slot in a future version.
-    ///         User input should not be placed in storage in this contract until this migration
-    ///         happens. It is unlikely that keccak second preimage resistance will be broken,
-    ///         but it is better to be safe than sorry.
+    ///         Owner-set values in mapping slots (`isFeatureEnabled`, `privateConfig`) cannot
+    ///         reach this slot without a keccak second preimage.
     bytes32 public constant UNSAFE_BLOCK_SIGNER_SLOT = keccak256("systemconfig.unsafeblocksigner");
 
     /// @notice Storage slot that the L1CrossDomainMessenger address is stored at.
@@ -159,6 +158,11 @@ contract SystemConfig is ProxyAdminOwnedBase, OwnableUpgradeable, Reinitializabl
     /// @notice Bytes32 feature flag name to boolean enabled value.
     mapping(bytes32 => bool) public isFeatureEnabled;
 
+    /// @notice Configuration of the private chains of this chain's settlement group (OP Private),
+    ///         by private chain ID and update type. Each value uses the same encoding as the
+    ///         `ConfigUpdate` data for that update type. See `setPrivateConfig`.
+    mapping(uint256 => mapping(UpdateType => bytes)) public privateConfig;
+
     /// @notice Emitted when configuration is updated.
     /// @param version    SystemConfig version.
     /// @param updateType Type of update.
@@ -170,14 +174,24 @@ contract SystemConfig is ProxyAdminOwnedBase, OwnableUpgradeable, Reinitializabl
     /// @param enabled Whether the feature is enabled.
     event FeatureSet(bytes32 indexed feature, bool indexed enabled);
 
+    /// @notice Emitted when the configuration of a private chain is updated. Same shape as
+    ///         `ConfigUpdate`, plus the private chain's ID.
+    /// @param version    SystemConfig version.
+    /// @param chainId    Chain ID of the private chain.
+    /// @param updateType Type of update.
+    /// @param data       Encoded update data, same encoding as `ConfigUpdate` for `updateType`.
+    event PrivateConfigUpdate(
+        uint256 indexed version, uint256 indexed chainId, UpdateType indexed updateType, bytes data
+    );
+
     /// @notice Thrown when attempting to enable/disable a feature when already enabled/disabled,
     ///         respectively.
     error SystemConfig_InvalidFeatureState();
 
     /// @notice Semantic version.
-    /// @custom:semver 4.0.0
+    /// @custom:semver 4.4.0
     function version() public pure virtual returns (string memory) {
-        return "4.0.0";
+        return "4.4.0";
     }
 
     /// @notice Constructs the SystemConfig contract.
@@ -476,6 +490,21 @@ contract SystemConfig is ProxyAdminOwnedBase, OwnableUpgradeable, Reinitializabl
         emit ConfigUpdate(VERSION, UpdateType.DA_FOOTPRINT_GAS_SCALAR, data);
     }
 
+    /// @notice Updates the configuration of a private chain of this chain's settlement group (OP
+    ///         Private). Can only be called by the owner. Stores `_data` in `privateConfig` and
+    ///         emits `PrivateConfigUpdate`. It does not emit `ConfigUpdate` and does not change
+    ///         this chain's own configuration, so nodes of this chain ignore it.
+    ///         `_data` uses the same encoding as the `ConfigUpdate` data for `_updateType`, e.g.
+    ///         `abi.encode(address)` for `UNSAFE_BLOCK_SIGNER`. The contract does not validate
+    ///         `_chainId`, `_updateType` or `_data`. Nodes of the private chain validate them.
+    /// @param _chainId    Chain ID of the private chain.
+    /// @param _updateType Type of update.
+    /// @param _data       Encoded update data.
+    function setPrivateConfig(uint256 _chainId, UpdateType _updateType, bytes calldata _data) external onlyOwner {
+        privateConfig[_chainId][_updateType] = _data;
+        emit PrivateConfigUpdate(VERSION, _chainId, _updateType, _data);
+    }
+
     /// @notice Sets the start block in a backwards compatible way. Proxies
     ///         that were initialized before the startBlock existed in storage
     ///         can have their start block set by a user provided override.
@@ -541,28 +570,23 @@ contract SystemConfig is ProxyAdminOwnedBase, OwnableUpgradeable, Reinitializabl
 
         // Handle feature-specific safety logic here.
         if (_feature == Features.ETH_LOCKBOX) {
-            // It would probably better to check that the ETHLockbox contract is set inside the
-            // OptimismPortal2 contract before you're allowed to enable the feature here, but the
-            // portal checks that the feature is set before allowing you to set the lockbox, so
-            // these checks are good enough.
-
-            // Lockbox shouldn't be unset if the ethLockbox address is still configured in the
-            // OptimismPortal2 contract. Doing so would cause the system to start keeping ETH in
-            // the portal. This check means there's no way to stop using ETHLockbox at the moment
-            // after it's been configured (which is expected).
-            if (
-                isFeatureEnabled[_feature] && !_enabled
-                    && address(IOptimismPortal2(payable(optimismPortal())).ethLockbox()) != address(0)
-            ) {
+            // ETHLockbox cannot be disabled.
+            if (!_enabled) {
                 revert SystemConfig_InvalidFeatureState();
             }
 
-            // Lockbox can't be set or unset if the system is currently paused because it would
-            // change the pause identifier which would potentially cause the system to become
-            // unpaused unexpectedly.
-            if (paused()) {
+            // Enabling ETH_LOCKBOX switches paused() from the OptimismPortal identifier to the
+            // ETHLockbox identifier. Refuse while the OptimismPortal identifier is paused so the
+            // chain cannot become unpaused unexpectedly.
+            if (superchainConfig.paused(optimismPortal())) {
                 revert SystemConfig_InvalidFeatureState();
             }
+        }
+
+        // INTEROP cannot be disabled as the OPCM relies on it to reject re-migrating a
+        // member of an interop set.
+        if (_feature == Features.INTEROP && !_enabled) {
+            revert SystemConfig_InvalidFeatureState();
         }
 
         // Set the feature.
@@ -572,20 +596,12 @@ contract SystemConfig is ProxyAdminOwnedBase, OwnableUpgradeable, Reinitializabl
         emit FeatureSet(_feature, _enabled);
     }
 
-    /// @notice Returns the current pause state for this network. If the network is using
-    ///         ETHLockbox, the system is paused if either the global pause is active or the pause
-    ///         is active where the ETHLockbox address is used as the identifier. If the network is
-    ///         not using ETHLockbox, the system is paused if either the global pause is active or
-    ///         the pause is active where the OptimismPortal address is used as the identifier.
+    /// @notice Returns the current pause state for this network. The pause state is resolved
+    ///         through the ETHLockbox, which is paused if either the global pause is active or the
+    ///         pause is active where the ETHLockbox address is used as the identifier.
     /// @return bool True if the system is paused, false otherwise.
     function paused() public view returns (bool) {
-        // Determine the appropriate chain identifier based on the feature flags.
-        address identifier = isFeatureEnabled[Features.ETH_LOCKBOX]
-            ? address(IOptimismPortal2(payable(optimismPortal())).ethLockbox())
-            : address(optimismPortal());
-
-        // Check if either global or local pause is active.
-        return superchainConfig.paused(address(0)) || superchainConfig.paused(identifier);
+        return IOptimismPortal2(payable(optimismPortal())).ethLockbox().paused();
     }
 
     /// @notice Returns the guardian address of the SuperchainConfig.

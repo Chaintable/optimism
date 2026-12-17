@@ -7,11 +7,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/rpc"
 
-	oplog "github.com/ethereum-optimism/optimism/op-service/log"
+	"github.com/ethereum-optimism/optimism/op-service/httputil"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	optls "github.com/ethereum-optimism/optimism/op-service/tls"
 )
@@ -40,10 +40,10 @@ type Handler struct {
 	jwtSecret      []byte
 	wsEnabled      bool
 	httpRecorder   opmetrics.HTTPRecorder
+	httpBodyLimit  int
 
 	log         log.Logger
 	middlewares []Middleware
-	recorder    rpc.Recorder
 
 	// rpcRoutes is a collection of RPC servers
 	rpcRoutes     map[string]*rpc.Server
@@ -76,7 +76,7 @@ func NewHandler(appVersion string, opts ...Option) *Handler {
 	// Outer-most middlewares: logging, metrics, TLS
 	handler = optls.NewPeerTLSMiddleware(handler)
 	handler = opmetrics.NewHTTPRecordingMiddleware(bs.httpRecorder, handler)
-	handler = oplog.NewLoggingMiddleware(bs.log, handler)
+	handler = httputil.NewLoggingMiddleware(bs.log, handler)
 	bs.outer = handler
 
 	if err := bs.AddRPC(rootRoute); err != nil {
@@ -159,7 +159,14 @@ func (b *Handler) AddRPCWithAuthentication(route string, isAuthenticated *bool) 
 	}
 
 	srv := rpc.NewServer()
-	srv.SetRecorder(b.recorder)
+
+	// Set HTTP body limit if configured
+	if b.httpBodyLimit > 0 {
+		srv.SetHTTPBodyLimit(b.httpBodyLimit)
+		b.log.Info("RPC server HTTP body limit configured",
+			"route", route,
+			"limit_mb", b.httpBodyLimit/(1024*1024))
+	}
 
 	if err := srv.RegisterName("health", &healthzAPI{
 		appVersion: b.appVersion,
@@ -225,7 +232,7 @@ func (b *Handler) newHealthMiddleware(next http.Handler) http.Handler {
 func (b *Handler) newHttpRPCMiddleware(server *rpc.Server, next http.Handler, jwtSecret []byte) http.Handler {
 	// Only allow RPC handlers behind the appropriate CORS / vhost / JWT setup.
 	// Note that websockets have their own handler-stack, also configured with CORS and JWT, separately.
-	httpHandler := node.NewHTTPHandlerStack(server, b.corsHosts, b.vHosts, jwtSecret)
+	httpHandler := node.NewHTTPHandlerStack(server, b.corsHosts, b.vHosts, jwtSecret, false)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// URL is already stripped with http.StripPrefix
 		if r.URL.Path == "" {

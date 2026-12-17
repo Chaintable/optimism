@@ -5,12 +5,12 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/log"
 
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/apis"
 	"github.com/ethereum-optimism/optimism/op-service/client"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/sources/caching"
 )
 
@@ -74,6 +74,12 @@ func (s *L1Client) L1BlockRefByLabel(ctx context.Context, label eth.BlockLabel) 
 // Notice, we cannot cache a block reference by number because L1 re-orgs can invalidate the cached block reference.
 func (s *L1Client) L1BlockRefByNumber(ctx context.Context, num uint64) (eth.L1BlockRef, error) {
 	return s.BlockRefByNumber(ctx, num)
+}
+
+// L1BlockRefsByNumbers returns the [eth.L1BlockRef]s at the given block numbers, in order,
+// from one request. Like [L1Client.L1BlockRefByNumber], the results are not cached by number.
+func (s *L1Client) L1BlockRefsByNumbers(ctx context.Context, nums []uint64) ([]eth.L1BlockRef, error) {
+	return s.BlockRefsByNumbers(ctx, nums)
 }
 
 // L1BlockRefByHash returns the [eth.L1BlockRef] for the given block hash.

@@ -11,15 +11,16 @@ import (
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/ethereum-optimism/optimism/op-interop-filter/flags"
 	"github.com/ethereum-optimism/optimism/op-interop-filter/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 
 	"github.com/ethereum-optimism/optimism/op-core/interop"
 	messages "github.com/ethereum-optimism/optimism/op-core/interop/messages"
 	safety "github.com/ethereum-optimism/optimism/op-service/eth/safety"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 )
 
 // Backend coordinates chain ingesters and handles CheckAccessList requests.
@@ -36,6 +37,10 @@ type Backend struct {
 
 	// Manual failsafe override
 	manualFailsafe atomic.Bool
+	// failsafeStatePath is where the manual failsafe is stored across restarts. Empty disables storage.
+	failsafeStatePath string
+	// setFailsafeMu keeps the stored manual failsafe equal to the in-memory value when calls overlap.
+	setFailsafeMu sync.Mutex
 
 	// failsafeMu serializes failsafe metric/log refreshes so concurrent error
 	// transitions cannot latch a stale gauge value or interleave log lines.
@@ -47,6 +52,8 @@ type Backend struct {
 
 	// Compatibility mode for legacy clients that omit executing chainID.
 	legacyCheckAccessListFormat bool
+
+	maxAccessEntries int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -68,9 +75,16 @@ type BackendParams struct {
 	CrossValidator              CrossValidator
 	Passthrough                 bool
 	LegacyCheckAccessListFormat bool
+	// MaxAccessEntries caps the entries in one request; zero means flags.DefaultMaxAccessEntries.
+	MaxAccessEntries int
 
 	ReorgRecoveryEnabled bool
 	FailsafeLogInterval  time.Duration
+
+	// ManualFailsafe is the manual failsafe state at start.
+	ManualFailsafe bool
+	// FailsafeStatePath is where SetFailsafeEnabled stores the manual failsafe. Empty disables storage.
+	FailsafeStatePath string
 }
 
 // Failsafe reason labels that are not chain-ingester errors. Chain errors use
@@ -110,6 +124,11 @@ type failsafeObserver interface {
 func NewBackend(parentCtx context.Context, params BackendParams) *Backend {
 	ctx, cancel := context.WithCancel(parentCtx)
 
+	maxAccessEntries := params.MaxAccessEntries
+	if maxAccessEntries <= 0 {
+		maxAccessEntries = flags.DefaultMaxAccessEntries
+	}
+
 	b := &Backend{
 		log:                         params.Logger,
 		metrics:                     params.Metrics,
@@ -117,11 +136,14 @@ func NewBackend(parentCtx context.Context, params BackendParams) *Backend {
 		crossValidator:              params.CrossValidator,
 		passthrough:                 params.Passthrough,
 		legacyCheckAccessListFormat: params.LegacyCheckAccessListFormat,
+		maxAccessEntries:            maxAccessEntries,
 		ctx:                         ctx,
 		cancel:                      cancel,
 		reorgRecoveryEnabled:        params.ReorgRecoveryEnabled,
 		failsafeLogInterval:         params.FailsafeLogInterval,
+		failsafeStatePath:           params.FailsafeStatePath,
 	}
+	b.manualFailsafe.Store(params.ManualFailsafe)
 	if b.failsafeLogInterval <= 0 {
 		b.failsafeLogInterval = defaultFailsafeLogInterval
 	}
@@ -141,6 +163,9 @@ func NewBackend(parentCtx context.Context, params BackendParams) *Backend {
 	}
 	if o, ok := b.crossValidator.(failsafeObserver); ok {
 		o.SetOnFailsafeChange(b.refreshFailsafe)
+	}
+	if params.ManualFailsafe {
+		b.refreshFailsafe()
 	}
 
 	return b
@@ -205,10 +230,21 @@ func (b *Backend) PassthroughEnabled() bool {
 	return b.passthrough
 }
 
-// SetFailsafeEnabled sets the manual failsafe override.
-func (b *Backend) SetFailsafeEnabled(enabled bool) {
+// SetFailsafeEnabled sets the manual failsafe override and stores it for the next start.
+// The in-memory change applies even if the write fails, so an operator can always act in an incident.
+func (b *Backend) SetFailsafeEnabled(enabled bool) error {
+	b.setFailsafeMu.Lock()
+	defer b.setFailsafeMu.Unlock()
 	b.manualFailsafe.Store(enabled)
 	b.refreshFailsafe()
+	if b.failsafeStatePath == "" {
+		return nil
+	}
+	if err := writeManualFailsafe(b.failsafeStatePath, enabled); err != nil {
+		b.log.Error("Manual failsafe will not survive a restart", "enabled", enabled, "err", err)
+		return fmt.Errorf("failsafe set in memory only, it will not survive a restart: %w", err)
+	}
+	return nil
 }
 
 // refreshFailsafe recomputes the failsafe metrics and logs reason transitions.
@@ -431,6 +467,9 @@ func (b *Backend) CheckAccessList(ctx context.Context, inboxEntries []common.Has
 		b.log.Debug("Supporting legacy check access list format", "executing_chain", execDescriptor.ChainID)
 	}
 
+	// Each entry can cost a read of a whole block record, so parse and count every entry before
+	// validating any, validate repeats once, and stop as soon as the caller gives up.
+	var accesses []messages.Access
 	remaining := inboxEntries
 	for len(remaining) > 0 {
 		var access messages.Access
@@ -441,6 +480,25 @@ func (b *Backend) CheckAccessList(ctx context.Context, inboxEntries []common.Has
 			b.metrics.RecordCheckAccessListRejection("parse_error")
 			return fmt.Errorf("failed to parse access entry: %w", err)
 		}
+		if len(accesses) == b.maxAccessEntries {
+			b.metrics.RecordCheckAccessList(false)
+			b.metrics.RecordCheckAccessListRejection("too_many_entries")
+			return fmt.Errorf("more than %d access entries: %w", b.maxAccessEntries, ErrTooManyAccessEntries)
+		}
+		accesses = append(accesses, access)
+	}
+
+	seen := make(map[messages.Access]struct{}, len(accesses))
+	for _, access := range accesses {
+		if err := ctx.Err(); err != nil {
+			// Nobody receives this answer, so it is neither a failed check nor a rejection.
+			b.metrics.RecordCheckAccessListCancelled()
+			return err
+		}
+		if _, dup := seen[access]; dup {
+			continue
+		}
+		seen[access] = struct{}{}
 
 		if err := b.crossValidator.ValidateAccessEntry(access, minSafety, execDescriptor); err != nil {
 			b.metrics.RecordCheckAccessList(false)

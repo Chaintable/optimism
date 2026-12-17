@@ -46,9 +46,8 @@ type SuperRootQuerier struct {
 	userRPC string
 }
 
-// NewOpNodeSuperRoots wraps a single op-node's superroot_atTimestamp endpoint as a
-// super-root source. Only superroot_atTimestamp is served by op-node; SyncStatus
-// (supernode_syncStatus) is not available on this source.
+// NewOpNodeSuperRoots wraps a single rollup node's (op-node or kona-node)
+// superroot_atTimestamp endpoint as a super-root source.
 func NewOpNodeSuperRoots(cl *L2CLNode) *SuperRootQuerier {
 	return &SuperRootQuerier{
 		commonImpl: commonFromT(cl.t),
@@ -78,7 +77,18 @@ func (s *SuperRootQuerier) SuperRootAtTimestamp(timestamp uint64) eth.SuperRootA
 
 // AssertSuperRootAtTimestamp asserts that the super-root at the given timestamp matches the expected root claim.
 func (s *SuperRootQuerier) AssertSuperRootAtTimestamp(l2SequenceNumber uint64, rootClaim common.Hash) {
-	resp := s.SuperRootAtTimestamp(l2SequenceNumber)
+	s.requireSuperRootMatches(s.SuperRootAtTimestamp(l2SequenceNumber), l2SequenceNumber, rootClaim)
+}
+
+// AwaitSuperRootMatching waits for the super-root at the given timestamp, asserts that it matches
+// the expected root claim, and returns the response.
+func (s *SuperRootQuerier) AwaitSuperRootMatching(l2SequenceNumber uint64, rootClaim common.Hash) eth.SuperRootAtTimestampResponse {
+	resp := s.AwaitSuperRootAtTimestamp(l2SequenceNumber)
+	s.requireSuperRootMatches(resp, l2SequenceNumber, rootClaim)
+	return resp
+}
+
+func (s *SuperRootQuerier) requireSuperRootMatches(resp eth.SuperRootAtTimestampResponse, l2SequenceNumber uint64, rootClaim common.Hash) {
 	s.require.NotNilf(resp.Data, "super root does not exist at time %d", l2SequenceNumber)
 	superRoot := eth.SuperRoot(resp.Data.Super)
 	s.require.Equal(superRoot[:], rootClaim[:])
@@ -86,16 +96,78 @@ func (s *SuperRootQuerier) AssertSuperRootAtTimestamp(l2SequenceNumber uint64, r
 
 // AwaitValidatedTimestamp waits for the super-root at the given timestamp to be available.
 func (s *SuperRootQuerier) AwaitValidatedTimestamp(timestamp uint64) {
+	s.AwaitSuperRootAtTimestamp(timestamp)
+}
+
+// AwaitSuperRootAtTimestamp waits for the super-root at the given timestamp to be available and returns it.
+func (s *SuperRootQuerier) AwaitSuperRootAtTimestamp(timestamp uint64) eth.SuperRootAtTimestampResponse {
 	ctx, cancel := context.WithTimeout(s.ctx, 5*DefaultTimeout)
 	defer cancel()
+	var resp eth.SuperRootAtTimestampResponse
+	var lastErr error
 	err := wait.For(ctx, 1*time.Second, func() (bool, error) {
-		resp, err := s.api.SuperRootAtTimestamp(ctx, timestamp)
+		var err error
+		resp, err = s.api.SuperRootAtTimestamp(ctx, timestamp)
 		if err != nil {
-			return false, nil // Ignore transient errors.
+			lastErr = err
+			s.log.Debug("Super-root query failed, retrying", "timestamp", timestamp, "err", err)
+			return false, nil // Retry: some errors are transient.
 		}
 		return resp.Data != nil, nil
 	})
-	s.require.NoError(err, "super-root at timestamp %d was not validated in time", timestamp)
+	s.require.NoError(err, "super-root at timestamp %d was not validated in time; last error: %v", timestamp, lastErr)
+	return resp
+}
+
+// AwaitOptimisticBlockAtTimestamp waits for one chain's optimistic output to become available.
+func (s *SuperRootQuerier) AwaitOptimisticBlockAtTimestamp(
+	chainID eth.ChainID,
+	timestamp uint64,
+) eth.OptimisticBlock {
+	ctx, cancel := context.WithTimeout(s.ctx, 5*DefaultTimeout)
+	defer cancel()
+
+	var result eth.OptimisticBlock
+	var lastErr error
+	var lastCurrentL1 eth.BlockID
+	var chainPresent bool
+	var outputPresent bool
+	err := wait.For(ctx, time.Second, func() (bool, error) {
+		resp, err := s.api.SuperRootAtTimestamp(ctx, timestamp)
+		if err != nil {
+			lastErr = err
+			s.log.Warn("optimistic output query failed",
+				"chain_id", chainID,
+				"timestamp", timestamp,
+				"error", err,
+			)
+			return false, nil
+		}
+		lastErr = nil
+		lastCurrentL1 = resp.CurrentL1
+		out, ok := resp.OptimisticAtTimestamp[chainID]
+		chainPresent = ok
+		outputPresent = ok && out.Output != nil
+		s.log.Info("checked optimistic output",
+			"chain_id", chainID,
+			"timestamp", timestamp,
+			"chain_present", chainPresent,
+			"output_present", outputPresent,
+			"current_l1", lastCurrentL1,
+		)
+		if !outputPresent {
+			return false, nil
+		}
+		result = eth.OptimisticBlock{
+			BlockHash:  out.Output.BlockHash,
+			OutputRoot: out.OutputRoot,
+		}
+		return true, nil
+	})
+	s.require.NoErrorf(err,
+		"optimistic output for chain %s at timestamp %d was not available in time; last error: %v, chain present: %t, output present: %t, current L1: %s",
+		chainID, timestamp, lastErr, chainPresent, outputPresent, lastCurrentL1)
+	return result
 }
 
 // AwaitFullyProcessedL1 waits until the source has fully processed the given L1 block

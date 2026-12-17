@@ -8,7 +8,6 @@ import (
 
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/opcm"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/pipeline"
-	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/upgrade/embedded"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -23,22 +22,38 @@ func TestCLIPCDJourney(t *testing.T) {
 	rows := []struct {
 		name                       string
 		chainIDs                   []common.Hash
-		respectedGameType          embedded.GameType
-		fallbackGameType           embedded.GameType
+		respectedGameType          opcm.GameType
+		fallbackGameType           opcm.GameType
 		expectedContinueNonceDelta uint64
 	}{
 		{
 			name:                       "singleton-super-root",
 			chainIDs:                   []common.Hash{uint256.NewInt(1).Bytes32()},
-			respectedGameType:          embedded.GameTypeSuperCannonKona,
-			fallbackGameType:           embedded.GameTypeSuperPermissioned,
+			respectedGameType:          opcm.GameTypeSuperCannonKona,
+			fallbackGameType:           opcm.GameTypeSuperPermissioned,
 			expectedContinueNonceDelta: 1,
 		},
 		{
 			name:                       "two-chain-shared-super-root",
 			chainIDs:                   []common.Hash{uint256.NewInt(1).Bytes32(), uint256.NewInt(2).Bytes32()},
-			respectedGameType:          embedded.GameTypeSuperCannonKona,
-			fallbackGameType:           embedded.GameTypeSuperPermissioned,
+			respectedGameType:          opcm.GameTypeSuperCannonKona,
+			fallbackGameType:           opcm.GameTypeSuperPermissioned,
+			expectedContinueNonceDelta: 2,
+		},
+		{
+			// The prestate of a ZK game is a verification key, which this test never checks a
+			// proof against, so the ZK rows commit the same hash as the Kona rows.
+			name:                       "singleton-zk",
+			chainIDs:                   []common.Hash{uint256.NewInt(1).Bytes32()},
+			respectedGameType:          opcm.GameTypeZKDisputeGame,
+			fallbackGameType:           opcm.GameTypeSuperPermissioned,
+			expectedContinueNonceDelta: 1,
+		},
+		{
+			name:                       "two-chain-shared-super-root-zk",
+			chainIDs:                   []common.Hash{uint256.NewInt(1).Bytes32(), uint256.NewInt(2).Bytes32()},
+			respectedGameType:          opcm.GameTypeZKDisputeGame,
+			fallbackGameType:           opcm.GameTypeSuperPermissioned,
 			expectedContinueNonceDelta: 2,
 		},
 	}
@@ -105,6 +120,10 @@ func TestCLIPCDJourney(t *testing.T) {
 			for _, chainID := range row.chainIDs {
 				preparedChain, err := prepared.PreparedDeployment.Chain(chainID)
 				require.NoError(t, err)
+				respectedGameImplementation := preparedChain.FaultDisputeGameImpl
+				if row.respectedGameType == opcm.GameTypeZKDisputeGame {
+					respectedGameImplementation = prepared.ImplementationsDeployment.ZkDisputeGameImpl
+				}
 				liveChains = append(liveChains, pcdLiveChainExpectation{
 					chainID:                       chainID,
 					portal:                        preparedChain.OptimismPortalProxy,
@@ -112,7 +131,7 @@ func TestCLIPCDJourney(t *testing.T) {
 					anchorStateRegistry:           preparedChain.AnchorStateRegistryProxy,
 					respectedGameType:             row.respectedGameType,
 					fallbackGameType:              row.fallbackGameType,
-					respectedGameImplementation:   preparedChain.FaultDisputeGameImpl,
+					respectedGameImplementation:   respectedGameImplementation,
 					fallbackGameImplementation:    preparedChain.PermissionedDisputeGameImpl,
 					respectedGameAbsolutePrestate: prestate,
 					startingProposalRoot:          expectedProposal,

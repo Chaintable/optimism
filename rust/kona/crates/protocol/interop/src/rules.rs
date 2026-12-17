@@ -1,15 +1,16 @@
 //! The interop message-validity rules.
 //!
 //! This module is the single home of the rules that decide whether an interop message is valid:
-//! the activation invariant, timestamp ordering, the message expiry window and the same-timestamp
-//! cycle check. Both the fault-proof consolidation path ([`MessageGraph`](crate::MessageGraph))
-//! and the node-side verifier apply these rules via [`MessageRules`] so that the two never
-//! drift — a divergence here is a prestate divergence.
+//! the activation invariant, timestamp ordering, the message expiry window, the initiating block
+//! number and the same-timestamp cycle check. Both the fault-proof consolidation path
+//! ([`MessageGraph`](crate::MessageGraph)) and the node-side verifier apply these rules via
+//! [`MessageRules`] so that the two never drift — a divergence here is a prestate divergence.
 //!
 //! Rules reference: <https://specs.optimism.io/interop/messaging.html#invalid-messages>
 
 use crate::{errors::MessageGraphError, message::EnrichedExecutingMessage};
 use alloc::{collections::BTreeMap, string::ToString, vec, vec::Vec};
+use alloy_primitives::U256;
 use core::fmt::Debug;
 use kona_genesis::RollupConfig;
 use kona_registry::{HashMap, ROLLUP_CONFIGS};
@@ -118,6 +119,34 @@ impl<'a> MessageRules<'a> {
             .ok_or(MessageGraphError::MessageExpired { initiating_timestamp, executing_timestamp })
     }
 
+    /// Initiating block invariant: the identifier's block number must be the block the
+    /// initiating chain produced at `initiating_timestamp`.
+    ///
+    /// Derivation only accepts an L2 block at `parent.timestamp + block_time`, so block `n` has
+    /// timestamp `genesis.l2_time + (n - genesis.l2.number) * block_time`. op-node's span-batch
+    /// overlap check and super-root construction (`TargetBlockNumber`) rely on the same grid.
+    /// An identifier off this grid cannot reference a real log, so it is rejected before any
+    /// history lookup. Together with the expiry window, this bounds every lookup to the window.
+    pub fn check_initiating_block_number<E: Debug>(
+        initiating_config: &RollupConfig,
+        initiating_timestamp: u64,
+        block_number: U256,
+    ) -> Result<(), MessageGraphError<E>> {
+        let block_time = initiating_config.block_time;
+        let on_grid = block_time != 0 &&
+            initiating_timestamp
+                .checked_sub(initiating_config.genesis.l2_time)
+                .is_some_and(|elapsed| elapsed.is_multiple_of(block_time));
+        (on_grid &&
+            U256::from(initiating_config.block_number_from_timestamp(initiating_timestamp)) ==
+                block_number)
+            .then_some(())
+            .ok_or(MessageGraphError::InvalidMessageBlockNumber {
+                block_number,
+                timestamp: initiating_timestamp,
+            })
+    }
+
     /// Same-timestamp cycle check over a whole set of executing messages: runs the crate-private
     /// `detect_cycles` helper once per distinct executing timestamp present in `messages`.
     pub fn check_no_cycles<E: Debug>(
@@ -176,39 +205,110 @@ fn executing_message_before(
     (pp > 0).then(|| chain_node_indices[pp - 1])
 }
 
-/// Runs Kahn's topological sort algorithm to detect cycles.
+/// The cycle-detection dependency graph, held as one adjacency list per direction.
 ///
-/// Operates on algorithm state (parallel vecs) separately from the immutable graph nodes.
-/// Returns the indices of nodes participating in cycles, or an empty vec if acyclic.
-fn check_cycles(depends_on: &[Vec<usize>], depended_on_by: &mut [Vec<usize>]) -> Vec<usize> {
-    let n = depends_on.len();
-    if n == 0 {
-        return vec![];
+/// `depends_on` holds the forward edges, from an executing message to the node it depends on.
+/// `depended_on_by` holds the same edges reversed. Kosaraju's algorithm needs both directions,
+/// and building them together keeps their lengths equal by construction.
+#[derive(Debug)]
+struct DependencyGraph {
+    /// Forward edges: `depends_on[from]` lists the nodes `from` depends on.
+    depends_on: Vec<Vec<usize>>,
+    /// Reverse edges: `depended_on_by[to]` lists the nodes that depend on `to`.
+    depended_on_by: Vec<Vec<usize>>,
+}
+
+impl DependencyGraph {
+    /// Creates an edgeless graph over `node_count` nodes.
+    fn new(node_count: usize) -> Self {
+        Self {
+            depends_on: vec![Vec::new(); node_count],
+            depended_on_by: vec![Vec::new(); node_count],
+        }
     }
 
-    let mut resolved = vec![false; n];
+    /// Records that `from` depends on `to`.
+    fn add_edge(&mut self, from: usize, to: usize) {
+        self.depends_on[from].push(to);
+        self.depended_on_by[to].push(from);
+    }
 
-    loop {
-        // Find nodes with no depended_on_by and mark them resolved.
-        let mut remove_set = Vec::new();
-        for (i, deps) in depended_on_by.iter().enumerate() {
-            if !resolved[i] && deps.is_empty() {
-                resolved[i] = true;
-                remove_set.push(i);
+    /// Returns the indices of the nodes that lie on a directed cycle, or an empty vec if the
+    /// graph is acyclic.
+    ///
+    /// Finds strongly connected components with Kosaraju's algorithm: collect the components
+    /// over the reverse edges, in decreasing finish order over the forward edges.
+    fn cycle_nodes(&self) -> Vec<usize> {
+        let finish_order = self.finish_order();
+
+        let mut assigned = vec![false; self.depends_on.len()];
+        let mut on_cycle = Vec::new();
+        for &start in finish_order.iter().rev() {
+            if assigned[start] {
+                continue;
+            }
+
+            // The component doubles as the queue: every appended node is still unvisited.
+            assigned[start] = true;
+            let mut component = vec![start];
+            let mut next = 0;
+            while next < component.len() {
+                for &dependent in &self.depended_on_by[component[next]] {
+                    if !assigned[dependent] {
+                        assigned[dependent] = true;
+                        component.push(dependent);
+                    }
+                }
+                next += 1;
+            }
+
+            if self.component_has_cycle(&component) {
+                on_cycle.extend_from_slice(&component);
             }
         }
 
-        if remove_set.is_empty() {
-            // No progress, so we collect unresolved nodes (cycle participants).
-            return (0..n).filter(|&i| !resolved[i]).collect();
-        }
+        on_cycle
+    }
 
-        // Remove resolved nodes from depended_on_by of their dependencies.
-        for &removed_idx in &remove_set {
-            for &dep_idx in &depends_on[removed_idx] {
-                depended_on_by[dep_idx].retain(|&x| x != removed_idx);
+    /// Reports whether a strongly connected component holds a directed cycle. A component of
+    /// more than one node always does. A single node holds one only through a self-edge.
+    fn component_has_cycle(&self, component: &[usize]) -> bool {
+        component.len() > 1 || self.depends_on[component[0]].contains(&component[0])
+    }
+
+    /// Returns the nodes in depth-first finish order over the forward edges. The traversal is
+    /// iterative, so an adversarial dependency depth cannot exhaust the call stack.
+    fn finish_order(&self) -> Vec<usize> {
+        let node_count = self.depends_on.len();
+
+        let mut visited = vec![false; node_count];
+        let mut finish_order = Vec::with_capacity(node_count);
+        let mut stack = Vec::with_capacity(node_count);
+
+        for start in 0..node_count {
+            if visited[start] {
+                continue;
+            }
+
+            visited[start] = true;
+            stack.push((start, 0));
+
+            while let Some((node, next_edge)) = stack.pop() {
+                if next_edge == self.depends_on[node].len() {
+                    finish_order.push(node);
+                    continue;
+                }
+
+                stack.push((node, next_edge + 1));
+                let adjacent = self.depends_on[node][next_edge];
+                if !visited[adjacent] {
+                    visited[adjacent] = true;
+                    stack.push((adjacent, 0));
+                }
             }
         }
+
+        finish_order
     }
 }
 
@@ -262,18 +362,12 @@ pub(crate) fn detect_cycles(messages: &[EnrichedExecutingMessage], timestamp: u6
         indices.sort_by_key(|&idx| nodes[idx].log_index);
     }
 
-    // Build algorithm state: parallel vecs for depends_on / depended_on_by.
-    let mut depends_on: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    let mut depended_on_by: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-
-    // Add edges.
+    let mut graph = DependencyGraph::new(nodes.len());
     for chain_indices in chain_nodes.values() {
         for (i, &node_idx) in chain_indices.iter().enumerate() {
             // Intra-chain: depends on previous EM on the same chain.
             if i > 0 {
-                let prev_idx = chain_indices[i - 1];
-                depends_on[node_idx].push(prev_idx);
-                depended_on_by[prev_idx].push(node_idx);
+                graph.add_edge(node_idx, chain_indices[i - 1]);
             }
 
             // Cross-chain: depends on executingMessageBefore(targetChain, targetLogIdx).
@@ -283,21 +377,86 @@ pub(crate) fn detect_cycles(messages: &[EnrichedExecutingMessage], timestamp: u6
                 let Some(dep_idx) =
                     executing_message_before(&nodes, target_indices, target_log_idx)
             {
-                depends_on[node_idx].push(dep_idx);
-                depended_on_by[dep_idx].push(node_idx);
+                graph.add_edge(node_idx, dep_idx);
             }
         }
     }
 
-    // Run Kahn's algorithm.
-    let cycle_indices = check_cycles(&depends_on, &mut depended_on_by);
-    if cycle_indices.is_empty() {
-        return vec![];
-    }
-
-    // Collect unique chain IDs of cycle participants.
-    let mut cycle_chains: Vec<u64> = cycle_indices.iter().map(|&i| nodes[i].chain_id).collect();
+    // Collect the unique chain IDs of the nodes on a cycle.
+    let mut cycle_chains: Vec<u64> =
+        graph.cycle_nodes().into_iter().map(|i| nodes[i].chain_id).collect();
     cycle_chains.sort();
     cycle_chains.dedup();
     cycle_chains
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_eips::BlockNumHash;
+    use kona_genesis::ChainGenesis;
+
+    type E = core::convert::Infallible;
+
+    const GENESIS_TIME: u64 = 1_686_068_903;
+    const GENESIS_NUMBER: u64 = 105_235_063;
+
+    fn config(block_time: u64) -> RollupConfig {
+        RollupConfig {
+            block_time,
+            genesis: ChainGenesis {
+                l2_time: GENESIS_TIME,
+                l2: BlockNumHash { number: GENESIS_NUMBER, ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_check_initiating_block_number() {
+        let cases = [
+            ("on grid", config(2), GENESIS_TIME + 10, U256::from(GENESIS_NUMBER + 5), true),
+            ("genesis block", config(2), GENESIS_TIME, U256::from(GENESIS_NUMBER), true),
+            ("stale block number", config(2), GENESIS_TIME + 10, U256::from(1), false),
+            (
+                "next block number",
+                config(2),
+                GENESIS_TIME + 10,
+                U256::from(GENESIS_NUMBER + 6),
+                false,
+            ),
+            (
+                "misaligned timestamp",
+                config(2),
+                GENESIS_TIME + 11,
+                U256::from(GENESIS_NUMBER + 5),
+                false,
+            ),
+            // Claims the block `block_number_from_timestamp` clamps pre-genesis timestamps to.
+            ("before genesis", config(2), GENESIS_TIME - 2, U256::from(GENESIS_NUMBER), false),
+            ("zero block time", config(0), GENESIS_TIME, U256::from(GENESIS_NUMBER), false),
+            (
+                // Low 64 bits equal the grid block, so only a full-width comparison rejects it.
+                "number above u64",
+                config(2),
+                GENESIS_TIME + 10,
+                U256::from(GENESIS_NUMBER + 5) + (U256::from(1) << 64),
+                false,
+            ),
+        ];
+        for (name, config, timestamp, block_number, valid) in cases {
+            let result =
+                MessageRules::check_initiating_block_number::<E>(&config, timestamp, block_number);
+            if valid {
+                assert_eq!(result, Ok(()), "{name}");
+            } else {
+                assert_eq!(
+                    result,
+                    Err(MessageGraphError::InvalidMessageBlockNumber { block_number, timestamp }),
+                    "{name}"
+                );
+            }
+        }
+    }
 }

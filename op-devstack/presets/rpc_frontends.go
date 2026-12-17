@@ -54,7 +54,7 @@ type rpcELNode struct {
 	presetCommon
 
 	client    opclient.RPC
-	ethClient *sources.EthClient
+	ethClient apis.EthClient
 	chainID   eth.ChainID
 	userRPC   string
 	txTimeout time.Duration
@@ -62,10 +62,8 @@ type rpcELNode struct {
 
 var _ stack.ELNode = (*rpcELNode)(nil)
 
-func newRPCELNode(t devtest.T, name string, chainID eth.ChainID, rpcCl opclient.RPC, userRPC string, timeout time.Duration) rpcELNode {
-	t = t.WithCtx(stack.ContextWithChainID(t.Ctx(), chainID))
-	ethCl, err := sources.NewEthClient(rpcCl, t.Logger(), nil, sources.DefaultEthClientConfig(10))
-	t.Require().NoError(err)
+// newRPCELNode expects t to already carry the chain ID in its context.
+func newRPCELNode(t devtest.T, name string, chainID eth.ChainID, rpcCl opclient.RPC, ethCl apis.EthClient, userRPC string, timeout time.Duration) rpcELNode {
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
@@ -102,8 +100,11 @@ type l1ELFrontend struct {
 var _ stack.L1ELNode = (*l1ELFrontend)(nil)
 
 func newPresetL1ELNode(t devtest.T, name string, chainID eth.ChainID, rpcCl opclient.RPC, userRPC string) *l1ELFrontend {
+	t = t.WithCtx(stack.ContextWithChainID(t.Ctx(), chainID))
+	ethCl, err := sources.NewEthClient(rpcCl, t.Logger(), nil, sources.DefaultEthClientConfig(10))
+	t.Require().NoError(err)
 	return &l1ELFrontend{
-		rpcELNode: newRPCELNode(t, name, chainID, rpcCl, userRPC, 0),
+		rpcELNode: newRPCELNode(t, name, chainID, rpcCl, ethCl, userRPC, 0),
 	}
 }
 
@@ -155,11 +156,13 @@ type l2ELFrontend struct {
 	l2EngineClient *sources.EngineClient
 	lifecycle      stack.Lifecycle
 	control        stack.ControlledLifecycle
+	wipeable       stack.Wipeable
 }
 
 var _ stack.L2ELNode = (*l2ELFrontend)(nil)
 
 func newPresetL2ELNode(t devtest.T, name string, chainID eth.ChainID, userRPCCl opclient.RPC, userRPC string, engineRPCCl opclient.RPC, rollupCfg *rollup.Config) *l2ELFrontend {
+	t = t.WithCtx(stack.ContextWithChainID(t.Ctx(), chainID))
 	t.Require().NotNil(rollupCfg, "rollup config must be configured")
 	l2Client, err := sources.NewL2Client(userRPCCl, t.Logger(), nil, sources.L2ClientSimpleConfig(rollupCfg, false, 10, 10))
 	t.Require().NoError(err)
@@ -169,7 +172,7 @@ func newPresetL2ELNode(t devtest.T, name string, chainID eth.ChainID, userRPCCl 
 	engineClient, err := sources.NewEngineClient(engineRPCCl, t.Logger(), nil, engineClientCfg)
 	t.Require().NoError(err)
 	return &l2ELFrontend{
-		rpcELNode:      newRPCELNode(t, name, chainID, userRPCCl, userRPC, 0),
+		rpcELNode:      newRPCELNode(t, name, chainID, userRPCCl, l2Client, userRPC, 0),
 		l2Client:       l2Client,
 		l2EngineClient: engineClient,
 	}
@@ -191,6 +194,11 @@ func (r *l2ELFrontend) Start() {
 func (r *l2ELFrontend) Stop() {
 	r.require().NotNil(r.lifecycle, "L2EL node %s is not lifecycle-controllable", r.Name())
 	r.lifecycle.Stop()
+}
+
+func (r *l2ELFrontend) Wipe() {
+	r.require().NotNil(r.wipeable, "L2EL node %s is not wipeable", r.Name())
+	r.wipeable.Wipe()
 }
 
 func (r *l2ELFrontend) StartControlled(ctx context.Context) error {
@@ -412,18 +420,23 @@ func (r *supernodeFrontend) Running() bool {
 
 type conductorFrontend struct {
 	presetCommon
-	chainID eth.ChainID
-	api     conductorRpc.API
+	chainID           eth.ChainID
+	api               conductorRpc.API
+	rpcClient         opclient.RPC
+	consensusEndpoint string
 }
 
 var _ stack.Conductor = (*conductorFrontend)(nil)
 
-func newPresetConductor(t devtest.T, name string, chainID eth.ChainID, rpcCl *gethrpc.Client) *conductorFrontend {
+func newPresetConductor(t devtest.T, name string, chainID eth.ChainID, rpcCl *gethrpc.Client, consensusEndpoint string) *conductorFrontend {
 	t = t.WithCtx(stack.ContextWithChainID(t.Ctx(), chainID))
+	rpcClient := opclient.NewBaseRPCClient(rpcCl)
 	return &conductorFrontend{
-		presetCommon: newPresetCommon(t, name),
-		chainID:      chainID,
-		api:          conductorRpc.NewAPIClient(rpcCl),
+		presetCommon:      newPresetCommon(t, name),
+		chainID:           chainID,
+		api:               conductorRpc.NewAPIClient(rpcClient),
+		rpcClient:         rpcClient,
+		consensusEndpoint: consensusEndpoint,
 	}
 }
 
@@ -433,6 +446,14 @@ func (r *conductorFrontend) ChainID() eth.ChainID {
 
 func (r *conductorFrontend) RpcAPI() conductorRpc.API {
 	return r.api
+}
+
+func (r *conductorFrontend) ProxyRPC() opclient.RPC {
+	return r.rpcClient
+}
+
+func (r *conductorFrontend) ConsensusEndpoint() string {
+	return r.consensusEndpoint
 }
 
 type testSequencerFrontend struct {
@@ -497,7 +518,7 @@ func (r *syncTesterFrontend) API() apis.SyncTester {
 func (r *syncTesterFrontend) APIWithSession(sessionID string) apis.SyncTester {
 	require := r.T().Require()
 	require.NoError(synctester.IsValidSessionID(sessionID))
-	rpcCl, err := opclient.NewRPC(r.T().Ctx(), r.Logger(), r.addr+"/"+sessionID, opclient.WithLazyDial())
+	rpcCl, err := opclient.NewRPC(r.T().Ctx(), r.Logger(), r.addr+"/"+sessionID, rpcOpts()...)
 	require.NoError(err, "sync tester failed to initialize rpc per session")
 	return sources.NewSyncTesterClient(rpcCl)
 }

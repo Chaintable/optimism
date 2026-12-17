@@ -6,10 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
+
+	"github.com/ethereum-optimism/optimism/op-chain-ops/devkeys"
 )
 
 func TestLoadZKProgramVKey(t *testing.T) {
@@ -48,11 +49,15 @@ func TestZKProposerOptions(t *testing.T) {
 		WithZKProposalInterval(12*time.Second),
 		WithZKFastFinality(),
 		WithZKMetrics(),
+		WithZKLogPath("receipts"),
+		WithZKOwnedCreator(devkeys.UserKey(1)),
 	)
 	require.NoError(t, err)
 	require.Equal(t, 12*time.Second, *cfg.ProposalInterval)
 	require.True(t, cfg.FastFinality)
 	require.True(t, cfg.Metrics)
+	require.Equal(t, "receipts", cfg.LogPath)
+	require.Equal(t, devkeys.UserKey(1), cfg.OwnedCreator)
 }
 
 func TestZKProposerDisablesMetricsByDefault(t *testing.T) {
@@ -66,13 +71,39 @@ func TestZKProposerConfigRejectsInvalidProposalInterval(t *testing.T) {
 	require.EqualError(t, err, "ZK proposer interval must use whole seconds")
 }
 
-func TestStartZKProposerStoresMetricsAddress(t *testing.T) {
-	const metricsAddr = "127.0.0.1:1234"
-	runtime := &MultiChainRuntime{
-		startZKProposerFn: func() string { return metricsAddr },
-	}
+func TestZKProposerRuntimeLifecycle(t *testing.T) {
+	t.Run("not configured", func(t *testing.T) {
+		runtime := &MultiChainRuntime{}
 
-	runtime.StartZKProposer(devtest.SerialT(t))
+		_, err := runtime.startZKProposerRuntime()
+		require.EqualError(t, err, "ZK proposer is not configured")
+	})
 
-	require.Equal(t, metricsAddr, runtime.ZKProposerMetricsAddr())
+	t.Run("configured for delayed start", func(t *testing.T) {
+		handle := &ZKProposerRuntime{}
+		starts := 0
+		runtime := &MultiChainRuntime{
+			startZKProposerFn: func() *ZKProposerRuntime {
+				starts++
+				return handle
+			},
+		}
+
+		started, err := runtime.startZKProposerRuntime()
+		require.NoError(t, err)
+		require.Same(t, handle, started)
+		require.Equal(t, 1, starts)
+
+		_, err = runtime.startZKProposerRuntime()
+		require.EqualError(t, err, "ZK proposer is already started")
+		require.Equal(t, 1, starts)
+	})
+
+	t.Run("automatically started", func(t *testing.T) {
+		handle := &ZKProposerRuntime{}
+		runtime := &MultiChainRuntime{zkProposer: handle}
+
+		_, err := runtime.startZKProposerRuntime()
+		require.EqualError(t, err, "ZK proposer is already started")
+	})
 }

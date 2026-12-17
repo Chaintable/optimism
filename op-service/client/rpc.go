@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"time"
@@ -11,9 +12,10 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/ethereum/go-ethereum"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/ethereum-optimism/optimism/op-service/jsonrpc"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/retry"
 )
 
@@ -28,6 +30,7 @@ type RPC interface {
 
 type rpcConfig struct {
 	gethRPCOptions   []rpc.ClientOption
+	recorder         jsonrpc.Recorder
 	httpPollInterval time.Duration
 	backoffAttempts  int
 	limit            float64
@@ -37,6 +40,7 @@ type rpcConfig struct {
 	batchCallTimeout time.Duration
 	fixedDialBackoff time.Duration
 	connectTimeout   time.Duration
+	maxResponseSize  int64
 }
 
 type RPCOption func(cfg *rpcConfig)
@@ -74,6 +78,16 @@ func WithFixedDialBackoff(d time.Duration) RPCOption {
 	}
 }
 
+// WithMaxResponseSize sets the largest JSON-RPC response, in bytes, that the client reads over
+// HTTP or websocket. A larger response fails the call with ErrResponseTooLarge over HTTP; over
+// websocket it closes the connection with a read limit error. A size of 0 or less selects
+// DefaultMaxResponseSize; unlike geth's WithWebsocketMessageSizeLimit, it never removes the limit.
+func WithMaxResponseSize(size int64) RPCOption {
+	return func(cfg *rpcConfig) {
+		cfg.maxResponseSize = size
+	}
+}
+
 // WithHttpPollInterval configures the RPC to poll at the given rate, in case RPC subscriptions are not available.
 func WithHttpPollInterval(duration time.Duration) RPCOption {
 	return func(cfg *rpcConfig) {
@@ -82,6 +96,8 @@ func WithHttpPollInterval(duration time.Duration) RPCOption {
 }
 
 // WithGethRPCOptions passes the list of go-ethereum RPC options to the internal RPC instance.
+// They are applied after the response size limit of WithMaxResponseSize, so rpc.WithHTTPClient
+// removes the limit over HTTP and rpc.WithWebsocketMessageSizeLimit changes it over websocket only.
 func WithGethRPCOptions(gethRPCOptions ...rpc.ClientOption) RPCOption {
 	return func(cfg *rpcConfig) {
 		cfg.gethRPCOptions = append(cfg.gethRPCOptions, gethRPCOptions...)
@@ -106,11 +122,12 @@ func WithLazyDial() RPCOption {
 	}
 }
 
-// WithRPCRecorder makes the RPC client use the given RPC recorder.
+// WithRPCRecorder makes the RPC client report its requests and their responses to the given
+// recorder, if it is not nil. Subscriptions are not recorded.
 // Warning: this overwrites any previous recorder choice.
-func WithRPCRecorder(recorder rpc.Recorder) RPCOption {
+func WithRPCRecorder(recorder jsonrpc.Recorder) RPCOption {
 	return func(cfg *rpcConfig) {
-		cfg.gethRPCOptions = append(cfg.gethRPCOptions, rpc.WithRecorder(recorder))
+		cfg.recorder = recorder
 	}
 }
 
@@ -150,6 +167,9 @@ func applyOptions(opts []RPCOption) rpcConfig {
 	if cfg.batchCallTimeout == 0 {
 		cfg.batchCallTimeout = 20 * time.Second
 	}
+	if cfg.maxResponseSize <= 0 {
+		cfg.maxResponseSize = DefaultMaxResponseSize
+	}
 	return cfg
 }
 
@@ -168,11 +188,17 @@ func dialRPCClientWithBackoff(ctx context.Context, log log.Logger, addr string, 
 		bOff = retry.Fixed(cfg.fixedDialBackoff)
 	}
 	return retry.Do(ctx, cfg.backoffAttempts, bOff, func() (*rpc.Client, error) {
-		return CheckAndDial(ctx, log, addr, cfg.connectTimeout, cfg.gethRPCOptions...)
+		return checkAndDial(ctx, log, addr, cfg.connectTimeout, cfg.maxResponseSize, cfg.gethRPCOptions...)
 	})
 }
 
+// CheckAndDial dials addr, after checking that it accepts TCP connections, with responses
+// limited to DefaultMaxResponseSize.
 func CheckAndDial(ctx context.Context, log log.Logger, addr string, connectTimeout time.Duration, options ...rpc.ClientOption) (*rpc.Client, error) {
+	return checkAndDial(ctx, log, addr, connectTimeout, DefaultMaxResponseSize, options...)
+}
+
+func checkAndDial(ctx context.Context, log log.Logger, addr string, connectTimeout time.Duration, maxResponseSize int64, options ...rpc.ClientOption) (*rpc.Client, error) {
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 
@@ -180,11 +206,36 @@ func CheckAndDial(ctx context.Context, log log.Logger, addr string, connectTimeo
 		log.Warn("failed to dial address, but may connect later", "addr", addr)
 		return nil, fmt.Errorf("address unavailable (%s)", addr)
 	}
-	client, err := rpc.DialOptions(ctx, addr, options...)
+	client, err := dialRPCWithOptions(ctx, addr, maxResponseSize, options...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial address (%s): %w", addr, err)
 	}
 	return client, nil
+}
+
+// DefaultMaxResponseSize is the default limit on the size of a single JSON-RPC response (a batch
+// response counts as one). It is above the largest L2 block that derivation accepts: a channel
+// holds at most 100 MB of batch data, about 200 MB as hex in JSON. Clients that fetch block
+// receipts need MaxReceiptsResponseSize.
+const DefaultMaxResponseSize = 256 << 20
+
+// MaxReceiptsResponseSize is the response size limit for clients that fetch block receipts. A
+// receipts response can be about one byte of JSON per gas: an empty LOG0 costs 375 gas and adds
+// a log object of about 370 bytes. That makes about 500 MB for an L2 block at 500M gas, the
+// largest gas limit that SystemConfig accepts, and leaves room for L1 gas limits up to about 1G.
+const MaxReceiptsResponseSize = 1 << 30
+
+// dialRPCWithOptions dials addr with a limit of maxResponseSize bytes for each response, over HTTP
+// and over websocket. Over HTTP it counts the body after net/http inflates it; websocket
+// messages aren't compressed. options must not replace the HTTP client, or the limit is lost
+// over HTTP.
+func dialRPCWithOptions(ctx context.Context, addr string, maxResponseSize int64, options ...rpc.ClientOption) (*rpc.Client, error) {
+	httpClient := &http.Client{Transport: &limitedTransport{base: http.DefaultTransport, limit: maxResponseSize}}
+	options = append([]rpc.ClientOption{
+		rpc.WithHTTPClient(httpClient),
+		rpc.WithWebsocketMessageSizeLimit(maxResponseSize),
+	}, options...)
+	return rpc.DialOptions(ctx, addr, options...)
 }
 
 func IsURLAvailable(ctx context.Context, address string, timeout time.Duration) bool {
@@ -231,6 +282,9 @@ func wrapClient(c *rpc.Client, cfg rpcConfig) RPC {
 	var wrapped RPC
 	wrapped = &BaseRPCClient{c: c, callTimeout: cfg.callTimeout, batchCallTimeout: cfg.batchCallTimeout}
 
+	if cfg.recorder != nil {
+		wrapped = newRecordingRPC(wrapped, cfg.recorder)
+	}
 	if cfg.limit != 0 {
 		wrapped = NewRateLimitingClient(wrapped, rate.Limit(cfg.limit), cfg.burst)
 	}

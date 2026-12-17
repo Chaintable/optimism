@@ -51,6 +51,9 @@ pub fn spec_by_timestamp_after_bedrock(chain_spec: impl OpHardforks, timestamp: 
     OpSpecId::BEDROCK
 }
 
+/// UPSTREAM-MIRROR(copy): alloy-evm@0.39.0 `alloy_evm::eth::env::EvmEnvInput`
+///
+/// Omits upstream `excess_blob_gas` and `slot_number`; OP uses synthetic blob values and zero slot.
 /// Internal helper for constructing EVM environment from block header fields.
 struct EvmEnvInput {
     timestamp: BlockTimestamp,
@@ -117,6 +120,11 @@ pub fn evm_env_for_op_next_block(
     )
 }
 
+/// UPSTREAM-MIRROR(copy): alloy-evm@0.39.0 `alloy_evm::eth::env::EvmEnv::for_eth`
+///
+/// Copies upstream environment construction with OP fork mapping and blob semantics. Upstream
+/// sets `cfg_env.tx_gas_limit_cap` explicitly at Osaka; this leaves it unset and relies on revm's
+/// spec-derived EIP-7825 fallback, which `OpHandler::tx_gas` lifts for deposits.
 fn evm_env_for_op(
     input: EvmEnvInput,
     chain_spec: impl OpHardforks,
@@ -173,14 +181,14 @@ pub fn evm_env_for_op_payload(
 mod tests {
     use super::*;
     use alloy_consensus::Header;
+    #[cfg(feature = "engine")]
+    use alloy_consensus::{Block, BlockBody};
     use alloy_hardforks::EthereumHardfork;
-    use alloy_op_hardforks::{
-        EthereumHardforks, ForkCondition, OP_MAINNET_CANYON_TIMESTAMP,
-        OP_MAINNET_ECOTONE_TIMESTAMP, OP_MAINNET_FJORD_TIMESTAMP, OP_MAINNET_GRANITE_TIMESTAMP,
-        OP_MAINNET_HOLOCENE_TIMESTAMP, OP_MAINNET_ISTHMUS_TIMESTAMP, OP_MAINNET_JOVIAN_TIMESTAMP,
-        OP_MAINNET_REGOLITH_TIMESTAMP, OpChainHardforks, OpHardfork,
-    };
-    use alloy_primitives::BlockTimestamp;
+    use alloy_op_hardforks::{EthereumHardforks, ForkCondition, OpChainHardforks, OpHardfork};
+    #[cfg(feature = "engine")]
+    use alloy_primitives::{Address, B256, U256};
+    #[cfg(feature = "engine")]
+    use op_alloy::{consensus::OpTxEnvelope, rpc_types_engine::OpExecutionPayload};
 
     struct FakeHardfork {
         fork: OpHardfork,
@@ -230,6 +238,68 @@ mod tests {
         fn op_fork_activation(&self, fork: OpHardfork) -> ForkCondition {
             if fork == self.fork { self.cond } else { ForkCondition::Never }
         }
+    }
+
+    #[cfg(feature = "engine")]
+    fn execution_payload(header: Header) -> OpExecutionPayload {
+        let block = Block::<OpTxEnvelope> { header, body: BlockBody::default() };
+        OpExecutionPayload::from_block_unchecked(B256::ZERO, &block).0
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn payload_env_saturates_base_fee_and_sets_fork_fields() {
+        let prev_randao = B256::repeat_byte(0x11);
+        let header = Header {
+            beneficiary: Address::repeat_byte(0x22),
+            number: 42,
+            timestamp: 1_234,
+            mix_hash: prev_randao,
+            difficulty: U256::from(123),
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            ..Default::default()
+        };
+        let mut payload = execution_payload(header);
+        payload.as_v1_mut().base_fee_per_gas = U256::MAX;
+
+        let cases = [
+            (FakeHardfork::bedrock(), None),
+            (
+                FakeHardfork::ecotone(),
+                Some(BlobExcessGasAndPrice { excess_blob_gas: 0, blob_gasprice: 1 }),
+            ),
+        ];
+        for (fork, expected_blob) in cases {
+            let env = evm_env_for_op_payload(&payload, fork, 10);
+            assert_eq!(env.block_env.basefee, u64::MAX);
+            assert_eq!(env.block_env.prevrandao, Some(prev_randao));
+            assert_eq!(env.block_env.difficulty, U256::ZERO);
+            assert_eq!(env.block_env.blob_excess_gas_and_price, expected_blob);
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn payload_env_matches_converted_block_env() {
+        let header = Header {
+            beneficiary: Address::repeat_byte(0x22),
+            number: 42,
+            timestamp: 1_234,
+            mix_hash: B256::repeat_byte(0x11),
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            ..Default::default()
+        };
+        let payload = execution_payload(header);
+        let converted_block =
+            payload.as_v1().clone().into_block_raw().expect("valid payload converts to a block");
+        let fork = FakeHardfork::ecotone();
+
+        assert_eq!(
+            evm_env_for_op_payload(&payload, &fork, 10),
+            evm_env_for_op_block(&converted_block.header, &fork, 10),
+        );
     }
 
     /// The `BLOBBASEFEE` opcode must always be 1 on the OP Stack from Ecotone onward. Post-Jovian
@@ -297,22 +367,6 @@ mod tests {
         assert_eq!(actual_spec, expected_spec);
     }
 
-    #[test_case::test_case(OP_MAINNET_JOVIAN_TIMESTAMP, OpSpecId::JOVIAN; "Jovian")]
-    #[test_case::test_case(OP_MAINNET_ISTHMUS_TIMESTAMP, OpSpecId::ISTHMUS; "Isthmus")]
-    #[test_case::test_case(OP_MAINNET_HOLOCENE_TIMESTAMP, OpSpecId::HOLOCENE; "Holocene")]
-    #[test_case::test_case(OP_MAINNET_GRANITE_TIMESTAMP, OpSpecId::GRANITE; "Granite")]
-    #[test_case::test_case(OP_MAINNET_FJORD_TIMESTAMP, OpSpecId::FJORD; "Fjord")]
-    #[test_case::test_case(OP_MAINNET_ECOTONE_TIMESTAMP, OpSpecId::ECOTONE; "Ecotone")]
-    #[test_case::test_case(OP_MAINNET_CANYON_TIMESTAMP, OpSpecId::CANYON; "Canyon")]
-    #[test_case::test_case(OP_MAINNET_REGOLITH_TIMESTAMP, OpSpecId::REGOLITH; "Regolith")]
-    fn test_op_spec_maps_hardfork_successfully(timestamp: BlockTimestamp, expected_spec: OpSpecId) {
-        let fork = OpChainHardforks::op_mainnet();
-        let header = Header { timestamp, ..Default::default() };
-        let actual_spec = spec(&fork, &header);
-
-        assert_eq!(actual_spec, expected_spec);
-    }
-
     /// The OP fork chronology, oldest first. `Lagoon` is the newest fork.
     const FORK_CHRONOLOGY: [(OpHardfork, OpSpecId); 11] = [
         (OpHardfork::Bedrock, OpSpecId::BEDROCK),
@@ -356,20 +410,27 @@ mod tests {
         }
     }
 
-    /// Builds a chain config where every fork up to and including `forks[idx]` is active at
-    /// timestamp 1, mirroring a real chain that has progressed through the schedule. This is what
-    /// exercises the newest-first precedence in `spec_by_timestamp_after_bedrock`: with several
-    /// forks simultaneously active, the resolver must return the newest one.
-    fn cumulative_hardforks(idx: usize) -> OpChainHardforks {
-        let activations = FORK_CHRONOLOGY.iter().take(idx + 1).map(|(fork, _)| {
-            let cond = if *fork == OpHardfork::Bedrock {
-                ForkCondition::Block(0)
-            } else {
-                ForkCondition::Timestamp(1)
-            };
-            (*fork, cond)
-        });
+    /// Builds a chain config scheduling every fork up to and including `FORK_CHRONOLOGY[last]`,
+    /// fork `idx` at timestamp `activation(idx)` (Bedrock at block 0).
+    fn chronology_hardforks(last: usize, activation: impl Fn(usize) -> u64) -> OpChainHardforks {
+        let activations =
+            FORK_CHRONOLOGY.iter().take(last + 1).enumerate().map(|(idx, (fork, _))| {
+                let cond = if *fork == OpHardfork::Bedrock {
+                    ForkCondition::Block(0)
+                } else {
+                    ForkCondition::Timestamp(activation(idx))
+                };
+                (*fork, cond)
+            });
         OpChainHardforks::new(activations)
+    }
+
+    /// Every fork up to and including `FORK_CHRONOLOGY[idx]` active at timestamp 1, mirroring a
+    /// real chain that has progressed through the schedule. This is what exercises the
+    /// newest-first precedence in `spec_by_timestamp_after_bedrock`: with several forks
+    /// simultaneously active, the resolver must return the newest one.
+    fn cumulative_hardforks(idx: usize) -> OpChainHardforks {
+        chronology_hardforks(idx, |_| 1)
     }
 
     /// Locks in the corrected newest-first fork ordering: when forks are activated cumulatively
@@ -385,6 +446,20 @@ mod tests {
                 actual_spec, *expected_spec,
                 "with forks active up to {fork:?}, expected newest spec {expected_spec:?}",
             );
+        }
+    }
+
+    /// With every fork scheduled at `100 * idx`, a header resolves to the newest fork already
+    /// active, never to one that is scheduled but still in the future.
+    #[test]
+    fn test_spec_skips_scheduled_future_forks() {
+        let chain = chronology_hardforks(FORK_CHRONOLOGY.len() - 1, |idx| 100 * idx as u64);
+        for (idx, window) in FORK_CHRONOLOGY.windows(2).enumerate() {
+            let [(_, previous), (fork, expected)] = window else { unreachable!() };
+            let activation = 100 * (idx as u64 + 1);
+            let at = |timestamp| spec(&chain, &Header { timestamp, ..Default::default() });
+            assert_eq!(at(activation), *expected, "{fork:?} at its activation");
+            assert_eq!(at(activation - 1), *previous, "{fork:?} one second early");
         }
     }
 

@@ -8,7 +8,7 @@ use libp2p::{
     swarm::NetworkBehaviour,
 };
 
-use crate::{Event, Handler};
+use crate::{Event, Handler, gate};
 
 /// An error that can occur when creating a [`Behaviour`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -19,9 +19,6 @@ pub enum BehaviourError {
     /// Subscription failed.
     #[error("subscription failed")]
     SubscriptionFailed,
-    /// Failed to set the peer score on the gossipsub.
-    #[error("{0}")]
-    PeerScoreFailed(String),
 }
 
 /// The gossipsub behaviour, restricted to the topics the handlers serve.
@@ -31,6 +28,10 @@ pub type Gossipsub = libp2p::gossipsub::Behaviour<IdentityTransform, WhitelistSu
 #[derive(NetworkBehaviour, Debug)]
 #[behaviour(out_event = "Event")]
 pub struct Behaviour {
+    /// The peers, addresses and subnets the operator blocked.
+    ///
+    /// First, so that the swarm asks it about a connection before the other behaviours.
+    pub gate: gate::Behaviour,
     /// Responds to inbound pings and send outbound pings.
     #[debug(skip)]
     pub ping: libp2p::ping::Behaviour,
@@ -39,19 +40,16 @@ pub struct Behaviour {
     /// Enables the identify protocol.
     #[debug(skip)]
     pub identify: libp2p::identify::Behaviour,
-    /// Enables the sync request/response protocol.
-    /// See `<https://specs.optimism.io/protocol/rollup-node-p2p.html#payload_by_number>`
-    #[debug(skip)]
-    pub sync_req_resp: libp2p_stream::Behaviour,
 }
 
 impl Behaviour {
     /// Configures the swarm behaviors, subscribes to the gossip topics, and returns a new
-    /// [`Behaviour`].
+    /// [`Behaviour`] that refuses the connections `gate` refuses.
     pub fn new(
         public_key: libp2p::identity::PublicKey,
         cfg: Config,
         handlers: &[Box<dyn Handler>],
+        gate: gate::Behaviour,
     ) -> Result<Self, BehaviourError> {
         let ping = libp2p::ping::Behaviour::default();
 
@@ -69,8 +67,6 @@ impl Behaviour {
                 .with_agent_version("kona".to_string()),
         );
 
-        let sync_req_resp = libp2p_stream::Behaviour::new();
-
         if !topics.is_empty() {
             tracing::info!(target: "gossip", "Subscribed to topics:");
         }
@@ -80,7 +76,7 @@ impl Behaviour {
             tracing::info!(target: "gossip", "-> {}", topic);
         }
 
-        Ok(Self { identify, ping, gossipsub, sync_req_resp })
+        Ok(Self { gate, identify, ping, gossipsub })
     }
 }
 
@@ -107,7 +103,7 @@ mod tests {
         let key = libp2p::identity::Keypair::generate_secp256k1();
         let cfg = config::default_config();
         let handlers = vec![];
-        let _ = Behaviour::new(key.public(), cfg, &handlers).unwrap();
+        let _ = Behaviour::new(key.public(), cfg, &handlers, gate::Behaviour::default()).unwrap();
     }
 
     #[test]
@@ -120,7 +116,8 @@ mod tests {
             recv,
         );
         let handlers: Vec<Box<dyn Handler>> = vec![Box::new(block_handler)];
-        let mut behaviour = Behaviour::new(key.public(), cfg, &handlers).unwrap();
+        let mut behaviour =
+            Behaviour::new(key.public(), cfg, &handlers, gate::Behaviour::default()).unwrap();
 
         // The filter gates our own subscriptions and the ones peers announce.
         let result = behaviour.gossipsub.subscribe(&IdentTopic::new("/optimism/10/9/blocks"));
@@ -143,7 +140,8 @@ mod tests {
             recv,
         );
         let handlers: Vec<Box<dyn Handler>> = vec![Box::new(block_handler)];
-        let behaviour = Behaviour::new(key.public(), cfg, &handlers).unwrap();
+        let behaviour =
+            Behaviour::new(key.public(), cfg, &handlers, gate::Behaviour::default()).unwrap();
         let mut topics = behaviour.gossipsub.topics().cloned().collect::<Vec<TopicHash>>();
         topics.sort();
         assert_eq!(topics, op_mainnet_topics());

@@ -5,12 +5,12 @@ import (
 	"errors"
 	"time"
 
-	"github.com/ethereum/go-ethereum/log"
 	gn "github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/client"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/sources"
 )
@@ -61,6 +61,8 @@ func (cfg *L2EndpointConfig) Setup(ctx context.Context, log log.Logger,
 		client.WithDialAttempts(10),
 		client.WithCallTimeout(cfg.L2EngineCallTimeout),
 		client.WithRPCRecorder(metrics.NewRecorder("engine-api")),
+		// op-supernode's interop activity fetches L2 receipts through this client.
+		client.WithMaxResponseSize(client.MaxReceiptsResponseSize),
 	}
 	if cfg.LazyDial {
 		opts = append(opts, client.WithLazyDial())

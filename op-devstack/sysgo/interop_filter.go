@@ -10,7 +10,7 @@ import (
 	filterflags "github.com/ethereum-optimism/optimism/op-interop-filter/flags"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
-	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 )
 
 // InteropFilter wraps an in-process op-interop-filter service for devstack.
@@ -58,10 +58,10 @@ func (f *InteropFilter) WaitForReady(t devtest.T, timeout time.Duration) {
 
 // SetFailsafeEnabled toggles failsafe mode directly on the backend.
 // No admin RPC or JWT needed — this is the in-process advantage.
-func (f *InteropFilter) SetFailsafeEnabled(enabled bool) {
+func (f *InteropFilter) SetFailsafeEnabled(enabled bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.service.SetFailsafeEnabled(enabled)
+	return f.service.SetFailsafeEnabled(enabled)
 }
 
 // FailsafeEnabled returns the current failsafe state.
@@ -89,21 +89,28 @@ func (f *InteropFilter) Stop() {
 
 // startInteropFilter creates and starts an in-process interop filter.
 // Rollup configs are passed as Go structs — no file serialization needed.
-// The filter connects to EL nodes via the provided RPC URLs.
+// The filter connects to EL nodes via the provided RPC URLs. A nil messageExpiryWindow, in
+// seconds, means the default window.
 func startInteropFilter(
 	t devtest.T,
 	name string,
 	l2RPCs []string,
 	rollupConfigs map[eth.ChainID]*rollup.Config,
+	messageExpiryWindow *uint64,
 ) *InteropFilter {
 	logger := t.Logger().New("component", name)
+
+	expiryWindow := uint64(filter.DefaultMessageExpiryWindow.Seconds())
+	if messageExpiryWindow != nil {
+		expiryWindow = *messageExpiryWindow
+	}
 
 	cfg := &filter.Config{
 		L2RPCs:              l2RPCs,
 		RollupConfigs:       rollupConfigs,
 		DataDir:             t.TempDirWithPrefix(name),
-		BackfillDuration:    30 * time.Second,
-		MessageExpiryWindow: 7 * 24 * 3600, // 7 days in seconds
+		BackfillDuration:    filter.DefaultMessageExpiryWindow,
+		MessageExpiryWindow: expiryWindow,
 		PollInterval:        500 * time.Millisecond,
 		ValidationInterval:  200 * time.Millisecond,
 		RPCConcurrency:      filterflags.DefaultRPCConcurrency,

@@ -6,20 +6,21 @@ import (
 
 	gameTypes "github.com/ethereum-optimism/optimism/op-challenger/game/types"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
+	"github.com/ethereum-optimism/optimism/op-devstack/dsl"
 	"github.com/ethereum-optimism/optimism/op-devstack/dsl/proofs"
 	"github.com/ethereum-optimism/optimism/op-devstack/presets"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum/go-ethereum/common"
 )
 
-// newOpNodeSystem starts a single-chain interop system with no supernode, running an honest
-// op-challenger whose --superroot-rpc points at the op-node's superroot_atTimestamp endpoint.
-func newOpNodeSystem(t devtest.T) *presets.SingleChainInterop {
+// newL2CLSystem starts a single-chain interop system with no supernode, running an honest
+// op-challenger whose --superroot-rpc points at the CL's superroot_atTimestamp endpoint.
+func newL2CLSystem(t devtest.T) *presets.SingleChainInterop {
 	return presets.NewSingleChainInteropNoSupernodeZKDispute(t)
 }
 
 // newSupernodeSystem starts a supernode-backed interop system whose honest op-challenger sources
-// super roots from the supernode (with the honest kona-sp1-proposer also running unless disabled
+// super roots from the supernode (with the honest op-zk-proposer also running unless disabled
 // via extra options). It is returned as the shared *SingleChainInterop base so the same scenario
 // bodies run against either super-root source.
 func newSupernodeSystem(t devtest.T, extra ...presets.Option) *presets.SingleChainInterop {
@@ -67,7 +68,7 @@ func honestChallengerBeatsInvalidProposal(t devtest.T, sys *presets.SingleChainI
 // honestChallengerBeatsUnsafeProposal seeds a proposal for a timestamp the node has not yet made
 // safe. It has no canonical super root (Data == nil), which the honest challenger treats as invalid:
 // it challenges and, with no proof submitted, wins once the window expires without ever proving. The
-// op-node source reaches Data == nil via a skeleton result, the supernode source via a NotFound from
+// L2 CL source reaches Data == nil via a skeleton result, the supernode source via a NotFound from
 // VerifiedResultAtTimestamp — distinct paths that must reach the same outcome.
 func honestChallengerBeatsUnsafeProposal(t devtest.T, sys *presets.SingleChainInterop) {
 	factory := sys.DisputeGameFactory()
@@ -95,15 +96,16 @@ func honestChallengerBeatsUnsafeProposal(t devtest.T, sys *presets.SingleChainIn
 // super-root sources share the decision body; the supernode subtest additionally proves the
 // unchallenged valid proposal anchors (source-agnostic lifecycle behavior tested once).
 func TestZK_HonestChallenger_ValidProposal_DefenderWins(gt *testing.T) {
-	gt.Run("op-node", func(gt *testing.T) {
-		t := devtest.ParallelT(gt)
-		sys := newOpNodeSystem(t)
-		// The op-node preset runs no kona-sp1-proposer; seed the proposal manually.
+	gt.Parallel()
+	gt.Run("l2cl", func(gt *testing.T) {
+		t := devtest.SerialT(gt)
+		sys := newL2CLSystem(t)
+		// The L2 CL preset runs no op-zk-proposer; seed the proposal manually.
 		game := sys.DisputeGameFactory().StartZKGame(sys.FunderL1.NewFundedEOA(eth.OneEther))
 		honestChallengerResolvesValidProposal(t, sys, game)
 	})
 	gt.Run("supernode", func(gt *testing.T) {
-		t := devtest.ParallelT(gt)
+		t := devtest.SerialT(gt)
 		sys := newSupernodeSystem(t)
 		// The honest proposer creates the valid root proposal.
 		game := honestChallengerResolvesValidProposal(t, sys, sys.DisputeGameFactory().WaitForZKGameAtIndex(0))
@@ -117,16 +119,17 @@ func TestZK_HonestChallenger_ValidProposal_DefenderWins(gt *testing.T) {
 
 // TestZK_HonestChallenger_InvalidProposal_ChallengerWins checks that the honest challenger detects an
 // invalid super-root proposal, challenges it, and — with no prover submitting a proof — resolves it
-// CHALLENGER_WINS. The challenger never proves; proving is the proposer's responsibility. The two
-// super-root sources share the decision body; the supernode subtest additionally proves the
-// challenger claims its credit and the invalid proposal never advances the anchor state.
+// CHALLENGER_WINS. The challenger never proves; proving is the proposer's responsibility. The op-node
+// and supernode subtests run the same challenge flow. The supernode subtest also checks that the
+// challenger receives its credit as ETH and that the invalid proposal never advances the anchor state.
 func TestZK_HonestChallenger_InvalidProposal_ChallengerWins(gt *testing.T) {
-	gt.Run("op-node", func(gt *testing.T) {
-		t := devtest.ParallelT(gt)
-		honestChallengerBeatsInvalidProposal(t, newOpNodeSystem(t))
+	gt.Parallel()
+	gt.Run("l2cl", func(gt *testing.T) {
+		t := devtest.SerialT(gt)
+		honestChallengerBeatsInvalidProposal(t, newL2CLSystem(t))
 	})
 	gt.Run("supernode", func(gt *testing.T) {
-		t := devtest.ParallelT(gt)
+		t := devtest.SerialT(gt)
 		// This subtest asserts the anchor never moves, so no honest proposer:
 		// its valid proposals would legitimately advance the anchor.
 		sys := newSupernodeSystem(t, presets.WithoutHonestProposer())
@@ -134,9 +137,14 @@ func TestZK_HonestChallenger_InvalidProposal_ChallengerWins(gt *testing.T) {
 		anchorRoot, anchorSequence := registry.AnchorRoot()
 
 		game := honestChallengerBeatsInvalidProposal(t, sys)
-		// The challenger closes the invalid game and claims its credit once finality elapses.
+		// The challenger closes the invalid game and unlocks its credit once finality elapses,
+		// then withdraws it once the DelayedWETH delay elapses.
 		advanceL1To(sys, game.ResolvedAt()+uint64(presets.DefaultZKFinalityDelay/time.Second)+1)
-		game.WaitForClaimedCredit(zkChallengerAddress(t, sys.L2ChainA.ChainID()))
+		challenger := zkChallengerAddress(t, sys.L2ChainA.ChainID())
+		withdrawal := game.WaitForCreditUnlocked(challenger)
+		weth := sys.DisputeGameFactory().DelayedWETH(game.WETHAddress())
+		advanceL1To(sys, withdrawal.MaturesAt(weth.Delay()))
+		game.WaitForClaimedCredit(challenger)
 
 		// The invalid proposal must not advance the anchor state.
 		actualRoot, actualSequence := registry.AnchorRoot()
@@ -151,7 +159,7 @@ func TestZK_HonestChallenger_InvalidProposal_ChallengerWins(gt *testing.T) {
 // submit the on-chain challenge before the challenge window expires.
 func TestZK_HonestChallenger_SourceRecovers_ChallengesInvalidProposal(gt *testing.T) {
 	t := devtest.ParallelT(gt)
-	sys := newOpNodeSystem(t)
+	sys := newL2CLSystem(t)
 	proxy := sys.ZKChallengerSuperRootRPCProxy()
 	proxy.Stall()
 
@@ -205,23 +213,18 @@ func TestZK_HonestChallenger_InvalidChainBProposal_ChallengesProposal(gt *testin
 // CHALLENGER_WINS. This is a distinct path from a mismatched-root proposal at an already-safe
 // timestamp, and each super-root source reaches Data == nil differently, so both are exercised.
 func TestZK_HonestChallenger_UnsafeProposal_ChallengerWins(gt *testing.T) {
-	gt.Run("op-node", func(gt *testing.T) {
-		t := devtest.ParallelT(gt)
-		honestChallengerBeatsUnsafeProposal(t, newOpNodeSystem(t))
+	gt.Parallel()
+	gt.Run("l2cl", func(gt *testing.T) {
+		t := devtest.SerialT(gt)
+		honestChallengerBeatsUnsafeProposal(t, newL2CLSystem(t))
 	})
 	gt.Run("supernode", func(gt *testing.T) {
-		t := devtest.ParallelT(gt)
+		t := devtest.SerialT(gt)
 		honestChallengerBeatsUnsafeProposal(t, newSupernodeSystem(t))
 	})
 }
 
-// TestZK_HonestChallenger_ChildOfInvalidParent_ChallengerWins checks resolution ordering: a child
-// game referencing an invalid parent resolves CHALLENGER_WINS by inheritance only after the honest
-// challenger has resolved the parent CHALLENGER_WINS. Resolution ordering is source-agnostic, so it
-// runs against the op-node source only.
-func TestZK_HonestChallenger_ChildOfInvalidParent_ChallengerWins(gt *testing.T) {
-	t := devtest.ParallelT(gt)
-	sys := newOpNodeSystem(t)
+func startInvalidParentWithChild(t devtest.T, sys *presets.SingleChainInterop) (*proofs.ZKGame, *proofs.ZKGame, *dsl.EOA) {
 	factory := sys.DisputeGameFactory()
 	proposer := sys.FunderL1.NewFundedEOA(eth.OneEther)
 	registry := sys.AnchorStateRegistry(sys.L2ChainA)
@@ -235,9 +238,70 @@ func TestZK_HonestChallenger_ChildOfInvalidParent_ChallengerWins(gt *testing.T) 
 		proofs.WithSuperRootFrom(outputRoots...),
 	)
 	child := factory.StartZKGame(proposer, proofs.WithZKParent(parent.FactoryIndex()))
+	return parent, child, proposer
+}
+
+// finalizeL1Head waits until the current L1 head is finalized. FakePoS finalizes
+// 20 blocks behind the head; time travel builds those blocks in seconds.
+// Jump 25 blocks for margin, which stays under FakePoS's 5 minute skip that
+// builds only one block.
+func finalizeL1Head(sys *presets.SingleChainInterop) {
+	head := sys.L1EL.BlockRefByLabel(eth.Unsafe)
+	sys.AdvanceTime(25 * sys.L1CL.BlockTime())
+	sys.L1EL.WaitForLabelRef(eth.Finalized, func(info eth.BlockInfo) (bool, error) {
+		return info.NumberU64() >= head.Number, nil
+	})
+}
+
+// TestZK_HonestChallenger_ChildOfInvalidParent_ChallengerWins pins bond credits after parent resolution.
+func TestZK_HonestChallenger_ChildOfInvalidParent_ChallengerWins(gt *testing.T) {
+	t := devtest.ParallelT(gt)
+	// The child window must outlast parent proof expiry and finalization; keep credit unclaimed for assertions.
+	sys := newSupernodeSystem(t,
+		presets.WithoutHonestProposer(),
+		presets.WithZKChallengeDuration(2*presets.DefaultZKProveDuration),
+		presets.WithDisputeGameFinalityDelaySeconds(uint64(presets.DefaultZKChallengeDuration/time.Second)),
+	)
+	parent, child, proposer := startInvalidParentWithChild(t, sys)
+	grandchild := sys.DisputeGameFactory().StartZKGame(proposer, proofs.WithZKParent(child.FactoryIndex()))
 
 	parent.WaitForProposalStatus(proofs.ZKProposalChallenged)
+	t.Require().Equal(uint8(proofs.ZKProposalUnchallenged), child.ClaimData().Status)
+	t.Require().Equal(uint8(proofs.ZKProposalUnchallenged), grandchild.ClaimData().Status)
+	honestChallenger := zkChallengerAddress(t, sys.L2ChainA.ChainID())
+
 	advanceL1To(sys, parent.ClaimData().Deadline+1)
 	parent.WaitForGameStatus(gameTypes.GameStatusChallengerWon)
+	finalizeL1Head(sys)
 	child.WaitForGameStatus(gameTypes.GameStatusChallengerWon)
+	t.Require().Equal(honestChallenger, child.ClaimData().Challenger)
+	t.Require().Equal(child.TotalBonds(), child.Credit(honestChallenger),
+		"honest challenger must receive the child's full bond credit")
+	finalizeL1Head(sys)
+	grandchild.WaitForGameStatus(gameTypes.GameStatusChallengerWon)
+	t.Require().Equal(honestChallenger, grandchild.ClaimData().Challenger)
+	t.Require().Equal(grandchild.TotalBonds(), grandchild.Credit(honestChallenger),
+		"honest challenger must receive the grandchild's full bond credit")
+}
+
+// TestZK_HonestChallenger_ChildOfInvalidParent_ExpiredChallengeWindow pins the proposer's lost bond.
+func TestZK_HonestChallenger_ChildOfInvalidParent_ExpiredChallengeWindow(gt *testing.T) {
+	t := devtest.ParallelT(gt)
+	sys := newSupernodeSystem(t,
+		presets.WithoutHonestProposer(),
+		presets.WithDisputeGameFinalityDelaySeconds(uint64(presets.DefaultZKChallengeDuration/time.Second)),
+	)
+	parent, child, proposer := startInvalidParentWithChild(t, sys)
+	parent.WaitForProposalStatus(proofs.ZKProposalChallenged)
+	t.Require().Equal(uint8(proofs.ZKProposalUnchallenged), child.ClaimData().Status)
+
+	deadline := max(parent.ClaimData().Deadline, child.ClaimData().Deadline)
+	advanceL1To(sys, deadline+1)
+	parent.WaitForGameStatus(gameTypes.GameStatusChallengerWon)
+	child.WaitForGameStatus(gameTypes.GameStatusChallengerWon)
+	t.Require().Equal(common.Address{}, child.ClaimData().Challenger)
+	t.Require().Equal(child.TotalBonds(), child.Credit(common.Address{}),
+		"an unchallenged child's bond must be credited to address(0)")
+	t.Require().Equal(eth.ZeroWei, child.Credit(proposer.Address()),
+		"the proposer must not recover an invalid child's bond")
 }

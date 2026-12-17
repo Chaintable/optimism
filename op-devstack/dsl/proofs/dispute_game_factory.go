@@ -3,6 +3,7 @@ package proofs
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"math/big"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/ethereum-optimism/optimism/cannon/mipsevm"
 	challengerConfig "github.com/ethereum-optimism/optimism/op-challenger/config"
+	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/contracts/gameargs"
 	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/trace/cannon"
 	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/trace/outputs"
 	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/trace/prestates"
@@ -23,11 +25,11 @@ import (
 	gameTypes "github.com/ethereum-optimism/optimism/op-challenger/game/types"
 	"github.com/ethereum-optimism/optimism/op-challenger/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 
 	challengerTypes "github.com/ethereum-optimism/optimism/op-challenger/game/fault/types"
@@ -228,23 +230,66 @@ func (f *DisputeGameFactory) GameArgs(gameType gameTypes.GameType) []byte {
 }
 
 func (f *DisputeGameFactory) WaitForGame() *FaultDisputeGame {
-	initialCount := f.GameCount()
+	idx, err := f.waitForNewGame(func(context.Context, int64) (bool, error) { return true, nil })
+	f.require.NoError(err, "dispute game factory did not create a new game")
+	return f.GameAtIndex(idx)
+}
+
+// WaitForSuperGameFrom waits for a new super game whose L2 timestamp is at least minTimestamp,
+// skipping new games before it.
+func (f *DisputeGameFactory) WaitForSuperGameFrom(minTimestamp uint64) *SuperFaultDisputeGame {
+	idx, err := f.waitForNewGame(func(ctx context.Context, idx int64) (bool, error) {
+		gameInfo, err := contractio.Read(f.dgf.GameAtIndex(big.NewInt(idx)), ctx)
+		if err != nil {
+			return false, err
+		}
+		game := bindings.NewFaultDisputeGame(bindings.WithClient(f.ethClient), bindings.WithTo(gameInfo.Proxy), bindings.WithTest(f.t))
+		timestamp, err := contractio.Read(game.L2SequenceNumber(), ctx)
+		if err != nil {
+			return false, err
+		}
+		if bigs.Uint64Strict(timestamp) < minTimestamp {
+			f.log.Info("Skipping game before timestamp", "index", idx, "gameTimestamp", timestamp, "minTimestamp", minTimestamp)
+			return false, nil
+		}
+		return true, nil
+	})
+	f.require.NoErrorf(err, "dispute game factory did not create a new game at or after timestamp %d", minTimestamp)
+	return f.SuperGameAtIndex(idx)
+}
+
+// waitForNewGame checks games created after the call, in index order, until isWanted accepts
+// one, and returns its index. Read errors are retried until the timeout.
+func (f *DisputeGameFactory) waitForNewGame(isWanted func(ctx context.Context, idx int64) (bool, error)) (int64, error) {
+	nextIndex := f.GameCount()
 	timedCtx, cancel := context.WithTimeout(f.t.Ctx(), 10*time.Minute)
 	defer cancel()
 	var lastReadErr error
 	err := wait.For(timedCtx, time.Second, func() (bool, error) {
 		count, readErr := contractio.Read(f.dgf.GameCount(), timedCtx)
-		lastReadErr = readErr
 		if readErr != nil {
-			f.log.Debug("Game count unavailable while waiting for new game", "current", initialCount, "err", readErr)
+			lastReadErr = readErr
+			f.log.Debug("Game count unavailable while waiting for new game", "next", nextIndex, "err", readErr)
 			return false, nil
 		}
-		gameCount := count.Int64()
-		f.t.Logf("waiting for new game. current=%d new=%d", initialCount, gameCount)
-		return gameCount > initialCount, nil
+		f.log.Info("Waiting for new game", "next", nextIndex, "count", count)
+		for ; nextIndex < count.Int64(); nextIndex++ {
+			wanted, readErr := isWanted(timedCtx, nextIndex)
+			if readErr != nil {
+				lastReadErr = readErr
+				f.log.Debug("Game unavailable while waiting for new game", "index", nextIndex, "err", readErr)
+				return false, nil
+			}
+			if wanted {
+				return true, nil
+			}
+		}
+		return false, nil
 	})
-	f.require.NoErrorf(err, "dispute game factory did not create a new game beyond count %d; last read error: %v", initialCount, lastReadErr)
-	return f.GameAtIndex(initialCount)
+	if err != nil {
+		return 0, errors.Join(err, lastReadErr)
+	}
+	return nextIndex, nil
 }
 
 // WaitForZKGameAtIndex waits until the factory holds a ZK dispute game at the
@@ -297,7 +342,7 @@ func (f *DisputeGameFactory) StartZKGame(eoa *dsl.EOA, opts ...GameOpt) *ZKGame 
 
 	timestamp := cfg.l2SequenceNumber
 	if !cfg.l2SequenceNumberSet {
-		minSequence := f.zkAnchorSequenceNumber()
+		minSequence := f.anchorSequenceNumber(gameTypes.ZKDisputeGameType)
 		if cfg.zkParentIndex != nil {
 			minSequence = f.ZKGameAtIndex(*cfg.zkParentIndex).L2SequenceNumber()
 		}
@@ -348,11 +393,14 @@ func (f *DisputeGameFactory) waitForSafeSuperRootAfter(sequence uint64) uint64 {
 	return timestamp
 }
 
-func (f *DisputeGameFactory) zkAnchorSequenceNumber() uint64 {
-	impl := f.ZKGameImpl()
+// anchorSequenceNumber reads the sequence number the game type's anchor commits to.
+func (f *DisputeGameFactory) anchorSequenceNumber(gameType gameTypes.GameType) uint64 {
+	// A game implementation holds its anchor registry in proxy call data, so read the factory args.
+	registryAddr, err := gameargs.AnchorStateRegistry(f.GameArgs(gameType))
+	f.require.NoErrorf(err, "failed to read the anchor registry from the factory args for %s", gameType)
 	registry := bindings.NewBindings[bindings.AnchorStateRegistry](
 		bindings.WithClient(f.ethClient),
-		bindings.WithTo(impl.Args.AnchorStateRegistry),
+		bindings.WithTo(registryAddr),
 		bindings.WithTest(f.t),
 	)
 	anchor := contract.Read(registry.GetAnchorRoot())
@@ -367,7 +415,8 @@ func (f *DisputeGameFactory) startSuperGameOfType(eoa *dsl.EOA, gameType gameTyp
 	}
 	timestamp := cfg.l2SequenceNumber
 	if !cfg.l2SequenceNumberSet {
-		timestamp = f.safeTimestamp()
+		// A proposal must commit past the anchor, so wait for a safe super root beyond it.
+		timestamp = f.waitForSafeSuperRootAfter(f.anchorSequenceNumber(gameType))
 	}
 	extraData := f.createSuperGameExtraData(timestamp, cfg)
 	rootClaim := cfg.rootClaim

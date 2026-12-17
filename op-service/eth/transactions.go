@@ -2,12 +2,13 @@ package eth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/ethereum-optimism/optimism/op-service/bigs"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 )
 
@@ -16,31 +17,15 @@ type L1Client interface {
 	NonceAt(ctx context.Context, account common.Address, blockNumber *big.Int) (uint64, error)
 }
 
-// EncodeTransactions encodes a list of transactions into opaque transactions.
-func EncodeTransactions(elems []*types.Transaction) ([]hexutil.Bytes, error) {
-	out := make([]hexutil.Bytes, len(elems))
-	for i, el := range elems {
-		dat, err := el.MarshalBinary()
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal tx %d: %w", i, err)
-		}
-		out[i] = dat
-	}
-	return out, nil
-}
+// checkRecentTxsAttempts bounds how often CheckRecentTxs restarts its search after observing a
+// reorg.
+const checkRecentTxsAttempts = 10
 
-// DecodeTransactions decodes a list of opaque transactions into transactions.
-func DecodeTransactions(data []hexutil.Bytes) ([]*types.Transaction, error) {
-	dest := make([]*types.Transaction, len(data))
-	for i := range dest {
-		var x types.Transaction
-		if err := x.UnmarshalBinary(data[i]); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal tx %d: %w", i, err)
-		}
-		dest[i] = &x
-	}
-	return dest, nil
-}
+// checkRecentTxsRetryDelay is the pause before CheckRecentTxs restarts its search, so that
+// load-balanced L1 backends a block apart get time to agree on the head.
+var checkRecentTxsRetryDelay = time.Second
+
+var errNonceReorg = errors.New("nonce inconsistent with the head nonce, likely due to a reorg")
 
 // CheckRecentTxs checks the depth recent blocks for txs from the account with address addr
 // and returns either:
@@ -52,42 +37,69 @@ func CheckRecentTxs(
 	depth int,
 	addr common.Address,
 ) (blockNum uint64, found bool, err error) {
+	for attempt := range checkRecentTxsAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return 0, false, errors.Join(err, ctx.Err())
+			case <-time.After(checkRecentTxsRetryDelay):
+			}
+		}
+		blockNum, found, err = checkRecentTxs(ctx, l1, depth, addr)
+		if !errors.Is(err, errNonceReorg) {
+			return blockNum, found, err
+		}
+	}
+	return 0, false, err
+}
+
+func checkRecentTxs(
+	ctx context.Context,
+	l1 L1Client,
+	depth int,
+	addr common.Address,
+) (blockNum uint64, found bool, err error) {
 	blockHeader, err := l1.HeaderByNumber(ctx, nil)
 	if err != nil {
 		return 0, false, fmt.Errorf("failed to retrieve current block header: %w", err)
 	}
+	if err := CheckHeader(blockHeader); err != nil {
+		return 0, false, fmt.Errorf("invalid current block header: %w", err)
+	}
 
-	currentBlock := blockHeader.Number
-	currentNonce, err := l1.NonceAt(ctx, addr, currentBlock)
+	currentBlock := bigs.Uint64Strict(blockHeader.Number)
+	currentNonce, err := l1.NonceAt(ctx, addr, new(big.Int).SetUint64(currentBlock))
 	if err != nil {
 		return 0, false, fmt.Errorf("failed to retrieve current nonce: %w", err)
 	}
 
-	oldestBlock := new(big.Int).Sub(currentBlock, big.NewInt(int64(depth)))
-	previousNonce, err := l1.NonceAt(ctx, addr, oldestBlock)
+	var oldestBlock uint64
+	if d := uint64(depth); currentBlock > d {
+		oldestBlock = currentBlock - d
+	}
+	previousNonce, err := l1.NonceAt(ctx, addr, new(big.Int).SetUint64(oldestBlock))
 	if err != nil {
 		return 0, false, fmt.Errorf("failed to retrieve previous nonce: %w", err)
 	}
 
 	if currentNonce == previousNonce {
 		// Most recent tx is older than the given depth
-		return bigs.Uint64Strict(oldestBlock), false, nil
+		return oldestBlock, false, nil
 	}
 
 	// Use binary search to find the block where the nonce changed
-	low := bigs.Uint64Strict(oldestBlock)
-	high := bigs.Uint64Strict(currentBlock)
+	low := oldestBlock
+	high := currentBlock
 
 	for low < high {
-		mid := (low + high) / 2
+		mid := low + (high-low)/2
 		midNonce, err := l1.NonceAt(ctx, addr, new(big.Int).SetUint64(mid))
 		if err != nil {
 			return 0, false, fmt.Errorf("failed to retrieve nonce at block %d: %w", mid, err)
 		}
 
 		if midNonce > currentNonce {
-			// Catch a reorg that causes inconsistent nonce
-			return CheckRecentTxs(ctx, l1, depth, addr)
+			return 0, false, fmt.Errorf("nonce %d at block %d above head nonce %d: %w", midNonce, mid, currentNonce, errNonceReorg)
 		} else if midNonce == currentNonce {
 			high = mid
 		} else {
@@ -105,5 +117,5 @@ func CheckRecentTxs(
 			low = mid + 1
 		}
 	}
-	return bigs.Uint64Strict(oldestBlock), false, nil
+	return oldestBlock, false, nil
 }

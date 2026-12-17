@@ -81,10 +81,6 @@ pub enum SpanDecodingError {
     /// Failed to decode transaction gas limits
     #[error("Failed to decode transaction gas limits")]
     TxGases,
-    /// Mismatch in length between the transaction type and signature arrays in a span batch
-    /// transaction payload.
-    #[error("Mismatch in length between the transaction type and signature arrays")]
-    TypeSignatureLenMismatch,
     /// Invalid transaction type
     #[error("Invalid transaction type")]
     InvalidTransactionType,
@@ -94,4 +90,8 @@ pub enum SpanDecodingError {
     /// Invalid transaction signature
     #[error("Invalid transaction signature")]
     InvalidTransactionSignature,
+    /// A post-exec (`0x7D`) transaction does not carry the span batch slot values the Lagoon
+    /// spec fixes for it.
+    #[error("Invalid post-exec transaction span batch slots")]
+    InvalidPostExecSlots,
 }

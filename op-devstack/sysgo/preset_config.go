@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	altda "github.com/ethereum-optimism/optimism/op-alt-da"
 	gameTypes "github.com/ethereum-optimism/optimism/op-challenger/game/types"
 	nodeSync "github.com/ethereum-optimism/optimism/op-node/rollup/sync"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
@@ -54,14 +55,23 @@ type PresetConfig struct {
 	MaxSequencingWindow        *uint64
 	RequireInteropNotAtGen     bool
 	MessageExpiryWindow        *uint64
-	UseInteropFilter           bool
+	// L2ToL2MessageExpiryPeriod, if non-zero, sets the L2ToL2CrossDomainMessenger's expiry period
+	// in every L2 genesis, in seconds. It must exceed MessageExpiryWindow.
+	L2ToL2MessageExpiryPeriod uint64
+	// PermissiveInteropFilter, if set, keeps multi-chain supernode runtimes from running the
+	// in-process op-interop-filter they otherwise point their op-reth ELs at when Lagoon is
+	// scheduled, so the ELs get a filter that accepts every interop tx instead.
+	PermissiveInteropFilter bool
 	// InteropLogBackfillDepth, if non-zero, configures the supernode to backfill
 	// initiating-message logs backward from the tip by this duration at startup.
 	InteropLogBackfillDepth time.Duration
 	PreGenesisSuperGame     *PreGenesisSuperGameConfig
 	ZKDisputeGame           *ZKDisputeGameConfig
 	ZKProposerOptions       []ZKProposerOption
-	// SkipHonestProposer skips starting the honest proposer (op-proposer, or kona-sp1-proposer for the ZK preset).
+	// ZKInitialGame deploys the chain with ZK_DISPUTE_GAME as its respected game. It excludes
+	// AddedGameTypes and RespectedGameTypes, which an OPCM upgrade applies after the deployment.
+	ZKInitialGame bool
+	// SkipHonestProposer skips starting the honest proposer (op-proposer, or op-zk-proposer for the ZK preset).
 	SkipHonestProposer bool
 	// SkipHonestChallenger skips starting the honest challenger.
 	SkipHonestChallenger bool
@@ -79,6 +89,21 @@ type PresetConfig struct {
 	// sequencers stopped, so the VN can bootstrap the chain the light sequencers EL-sync
 	// from before a test hands off sequencing to them.
 	SupernodeVNSequencerForBootstrap bool
+	// ConductorFastHealthChecks runs conductor health checks every second
+	// instead of the effectively-disabled hourly default, so conductor-driven
+	// failover reacts to sequencer failures within test timescales. Health
+	// stays purely liveness-based: the unsafe/safe staleness windows remain at
+	// an hour so chain-progression hiccups under CI load cannot flip a healthy
+	// sequencer to unhealthy.
+	ConductorFastHealthChecks bool
+	// AltDAStore, if set, runs the L2 chain on alt-DA with keccak commitments, served by a DA server
+	// that keeps the inputs in this store. Only single-chain runtimes honor it, and they wire only the
+	// batcher and the sequencer node to the DA server.
+	AltDAStore altda.KVStore
+	// FollowSourceCLKind, if set, starts the two-verifiers runtime's sequencer and its deriving
+	// verifier "b" on this CL kind. The follow-source verifier "c" always takes the kind
+	// DEVSTACK_L2CL_KIND selects, as the other two do when this is unset.
+	FollowSourceCLKind MixedL2CLKind
 }
 
 func NewPresetConfig() PresetConfig {

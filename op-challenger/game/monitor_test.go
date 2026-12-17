@@ -14,11 +14,11 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/wait"
 	"github.com/ethereum-optimism/optimism/op-service/clock"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 )
 
 // TestMonitorGames tests that the monitor can handle a new head event
@@ -46,7 +46,8 @@ func TestMonitorGames(t *testing.T) {
 				if headerNotSent {
 					select {
 					case sub.headers <- &ethtypes.Header{
-						Number: big.NewInt(1),
+						Number:  big.NewInt(1),
+						BaseFee: big.NewInt(1),
 					}:
 						headerNotSent = false
 					case <-ctx.Done():
@@ -95,7 +96,8 @@ func TestMonitorGames(t *testing.T) {
 				}
 				select {
 				case sub.headers <- &ethtypes.Header{
-					Number: big.NewInt(1),
+					Number:  big.NewInt(1),
+					BaseFee: big.NewInt(1),
 				}:
 				case <-ctx.Done():
 					return
@@ -399,19 +401,11 @@ func (m *mockNewHeadSource) SetErr(err error) {
 	m.err = err
 }
 
-func (m *mockNewHeadSource) Subscribe(
-	_ context.Context,
-	namespace string,
-	ch any,
-	_ ...any,
-) (ethereum.Subscription, error) {
+func (m *mockNewHeadSource) SubscribeNewHead(_ context.Context, ch chan<- *ethtypes.Header) (ethereum.Subscription, error) {
 	m.Lock()
 	defer m.Unlock()
-	if namespace != "eth" {
-		return nil, fmt.Errorf("only support eth RPC subscription, got %q", namespace)
-	}
 	errChan := make(chan error)
-	m.sub = &mockSubscription{errChan, (ch).(chan<- *ethtypes.Header)}
+	m.sub = &mockSubscription{errChan, ch}
 	if m.err != nil {
 		return nil, m.err
 	}

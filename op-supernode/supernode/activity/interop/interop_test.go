@@ -4,22 +4,26 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ethereum-optimism/optimism/op-core/interop/depset"
 	messages "github.com/ethereum-optimism/optimism/op-core/interop/messages"
 	optypes "github.com/ethereum-optimism/optimism/op-core/types"
 	"github.com/ethereum-optimism/optimism/op-service/bigs"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	oplog "github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-supernode/supernode/activity"
 	cc "github.com/ethereum-optimism/optimism/op-supernode/supernode/chain_container"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
-	gethlog "github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 )
 
 // =============================================================================
@@ -49,6 +53,22 @@ func newInteropTestHarness(t *testing.T) *interopTestHarness {
 		activationTime: 1000,
 		dataDir:        t.TempDir(),
 	}
+}
+
+func dependencySetForChains(t *testing.T, chains map[eth.ChainID]cc.InteropChain, expiry uint64) depset.DependencySet {
+	t.Helper()
+	dependencies := make(map[eth.ChainID]*depset.StaticConfigDependency, len(chains))
+	for chainID := range chains {
+		dependencies[chainID] = &depset.StaticConfigDependency{}
+	}
+	if expiry == 0 {
+		dependencySet, err := depset.NewStaticConfigDependencySet(dependencies)
+		require.NoError(t, err)
+		return dependencySet
+	}
+	dependencySet, err := depset.NewStaticConfigDependencySetWithMessageExpiryOverride(dependencies, expiry)
+	require.NoError(t, err)
+	return dependencySet
 }
 
 // WithActivation sets the interop activation timestamp.
@@ -100,24 +120,24 @@ func (h *interopTestHarness) Build() *interopTestHarness {
 		}
 		chains[id] = mock
 	}
-	h.interop = New(testLogger(), h.activationTime, 0, chains, h.dataDir, nil, h.logBackfillDepth, nil)
-	if h.interop != nil {
-		h.interop.l1Checker = noopL1Checker{}
-		h.interop.ctx = context.Background()
-		// Tests in this harness exercise progressAndRecord / verify paths
-		// directly. Fake cold-start init completion so synchronous accessors
-		// don't return ErrNotStarted. With chains configured the harness
-		// matches the legacy default (one past the default safe time, =
-		// activation+1); with no chains the activation itself is the start.
-		// Dedicated cold-start-init tests bypass the harness.
-		if len(chains) > 0 {
-			h.interop.verificationStartTimestamp = h.activationTime + 1
-		} else {
-			h.interop.verificationStartTimestamp = h.activationTime
-		}
-		h.interop.initialized.Store(true)
-		h.t.Cleanup(func() { _ = h.interop.Stop(context.Background()) })
+	var err error
+	h.interop, err = New(testLogger(), h.activationTime, dependencySetForChains(h.t, chains, 0), chains, h.dataDir, nil, h.logBackfillDepth, nil)
+	require.NoError(h.t, err)
+	h.interop.l1Checker = noopL1Checker{}
+	h.interop.ctx = context.Background()
+	// Tests in this harness exercise progressAndRecord / verify paths
+	// directly. Fake cold-start init completion so synchronous accessors
+	// don't return ErrNotStarted. With chains configured the harness
+	// matches the legacy default (one past the default safe time, =
+	// activation+1); with no chains the activation itself is the start.
+	// Dedicated cold-start-init tests bypass the harness.
+	if len(chains) > 0 {
+		h.interop.verificationStartTimestamp = h.activationTime + 1
+	} else {
+		h.interop.verificationStartTimestamp = h.activationTime
 	}
+	h.interop.initialized.Store(true)
+	h.t.Cleanup(func() { _ = h.interop.Stop(context.Background()) })
 	return h
 }
 
@@ -183,12 +203,19 @@ func TestNew(t *testing.T) {
 				return h.WithChain(10, nil).WithChain(8453, nil).SkipBuild()
 			},
 			run: func(t *testing.T, h *interopTestHarness) {
-				interop := New(testLogger(), h.activationTime, 0, h.Chains(), h.dataDir, nil, 0, nil)
-				require.NotNil(t, interop)
+				dependencySet := dependencySetForChains(t, h.Chains(), 1234)
+				interop, err := New(testLogger(), h.activationTime, dependencySet, h.Chains(), h.dataDir, nil, 0, nil)
+				require.NoError(t, err)
 				interop.l1Checker = noopL1Checker{}
 				t.Cleanup(func() { _ = interop.Stop(context.Background()) })
 
 				require.Equal(t, uint64(1000), interop.activationTimestamp)
+				execMsg := &messages.ExecutingMessage{
+					ChainID:   eth.ChainIDFromUInt64(10),
+					Timestamp: 2000,
+				}
+				err = interop.verifyExecutingMessage(eth.ChainIDFromUInt64(8453), 3235, 0, execMsg, nil)
+				require.ErrorIs(t, err, ErrMessageExpired)
 				require.NotNil(t, interop.verifiedDB)
 				require.Len(t, interop.chains, 2)
 				require.Len(t, interop.logsDBs, 2)
@@ -202,13 +229,34 @@ func TestNew(t *testing.T) {
 			},
 		},
 		{
-			name: "invalid dataDir returns nil",
+			name: "verified DB open failure returns an error",
 			setup: func(h *interopTestHarness) *interopTestHarness {
-				return h.WithDataDir("/nonexistent/path").SkipBuild()
+				dataDir := filepath.Join(h.t.TempDir(), "not-a-dir")
+				require.NoError(h.t, os.WriteFile(dataDir, nil, 0o600))
+				return h.WithDataDir(dataDir).SkipBuild()
 			},
 			run: func(t *testing.T, h *interopTestHarness) {
-				interop := New(testLogger(), h.activationTime, 0, h.Chains(), h.dataDir, nil, 0, nil)
+				interop, err := New(testLogger(), h.activationTime, nil, h.Chains(), h.dataDir, nil, 0, nil)
+				require.ErrorContains(t, err, "open verified DB")
 				require.Nil(t, interop)
+			},
+		},
+		{
+			name: "logs DB open failure returns an error and closes the verified DB",
+			setup: func(h *interopTestHarness) *interopTestHarness {
+				// A file at the chain directory path makes openLogsDB fail after the verified DB opens.
+				require.NoError(h.t, os.WriteFile(filepath.Join(h.dataDir, "chain-10"), nil, 0o600))
+				return h.WithChain(10, nil).SkipBuild()
+			},
+			run: func(t *testing.T, h *interopTestHarness) {
+				interop, err := New(testLogger(), h.activationTime, nil, h.Chains(), h.dataDir, nil, 0, nil)
+				require.ErrorContains(t, err, "open logs DB")
+				require.Nil(t, interop)
+
+				// bbolt holds a file lock until close, so this open times out if New leaked the verified DB.
+				db, err := bolt.Open(filepath.Join(h.dataDir, verifiedDBName+".db"), 0o600, &bolt.Options{Timeout: time.Second})
+				require.NoError(t, err)
+				require.NoError(t, db.Close())
 			},
 		},
 	}
@@ -1012,8 +1060,8 @@ func TestFirstVerifiableTimestampRestoresSafeHeadHandoffAfterRestart(t *testing.
 	}))
 	require.NoError(t, db.Close())
 
-	interop := New(testLogger(), 100, 0, nil, dataDir, nil, 0, nil)
-	require.NotNil(t, interop)
+	interop, err := New(testLogger(), 100, nil, nil, dataDir, nil, 0, nil)
+	require.NoError(t, err)
 	defer func() { require.NoError(t, interop.Stop(context.Background())) }()
 
 	first, err := interop.firstVerifiableTimestamp()
@@ -1437,8 +1485,8 @@ func TestInterop_FullCycle(t *testing.T) {
 	}
 
 	chains := map[eth.ChainID]cc.InteropChain{mock.id: mock}
-	interop := New(testLogger(), 100, 0, chains, dataDir, nil, 0, nil)
-	require.NotNil(t, interop)
+	interop, err := New(testLogger(), 100, dependencySetForChains(t, chains, 0), chains, dataDir, nil, 0, nil)
+	require.NoError(t, err)
 	interop.l1Checker = noopL1Checker{}
 	interop.ctx = context.Background()
 	interop.verificationStartTimestamp = 101
@@ -1590,6 +1638,91 @@ func TestInterop_ProgressAndRecord_L1InconsistencyTriggersRewind(t *testing.T) {
 	require.Empty(t, mock.rewindEngineCalls, "L1 drift rewinds accepted Supernode state only")
 }
 
+func TestInterop_RewindPastBackfill(t *testing.T) {
+	t.Run("halts instead of clearing backfill when the first verified timestamp is reorged out", func(t *testing.T) {
+		h := newInteropTestHarness(t). // newInteropTestHarness calls t.Parallel()
+						WithActivation(100).
+						WithLogBackfillDepth(time.Hour).
+						WithChain(10, func(m *mockChainContainer) {
+				m.currentL1 = eth.BlockRef{Number: 1000, Hash: common.HexToHash("0xL1")}
+				m.blockAtTimestamp = eth.L2BlockRef{Number: 500, Hash: common.HexToHash("0xL2")}
+			}).
+			Build()
+
+		mock := h.Mock(10)
+		h.interop.verifyFn = func(ts uint64, blocks map[eth.ChainID]eth.BlockID, _ map[eth.ChainID]eth.BlockID, _ *frontierVerificationView) (Result, error) {
+			return Result{Timestamp: ts, L1Inclusion: eth.BlockID{Number: 100}, L2Heads: blocks}, nil
+		}
+		h.interop.cycleVerifyFn = func(ts uint64, blocks map[eth.ChainID]eth.BlockID, _ *frontierVerificationView) (Result, error) {
+			return Result{}, nil
+		}
+
+		// The harness starts verification one past activation, so the node holds
+		// backfill below its first verified timestamp.
+		made, err := h.interop.progressAndRecord()
+		require.NoError(t, err)
+		require.True(t, made)
+		first, ok := h.interop.verifiedDB.FirstTimestamp()
+		require.True(t, ok)
+		require.Greater(t, first, h.interop.activationTimestamp)
+
+		trackingDB := &mockLogsDBWithState{
+			latestBlock: eth.BlockID{Number: 500, Hash: common.HexToHash("0xL2")},
+			hasBlocks:   true,
+		}
+		h.interop.logsDBs[mock.id] = trackingDB
+		h.interop.l1Checker = inconsistentL1Checker{}
+
+		_, err = h.interop.progress()
+		require.ErrorIs(t, err, ErrRewindPastBackfill)
+
+		last, ok := h.interop.verifiedDB.LastTimestamp()
+		require.True(t, ok)
+		require.Equal(t, first, last, "first verified entry is kept")
+		pending, err := h.interop.verifiedDB.GetPendingTransition()
+		require.NoError(t, err)
+		require.Nil(t, pending, "halt happens before the rewind is written to the WAL")
+		require.Zero(t, trackingDB.clearCalled, "backfill is not cleared")
+		require.False(t, trackingDB.rewindCalled)
+	})
+
+	// Without backfill below the first verified timestamp, the full rewind keeps clearing.
+	for _, tc := range []struct {
+		name          string
+		backfillDepth time.Duration
+		firstOffset   uint64 // first verified timestamp minus activation
+	}{
+		{name: "clears logsDBs when verification started at activation", backfillDepth: time.Hour, firstOffset: 0},
+		{name: "clears logsDBs when backfill is disabled", backfillDepth: 0, firstOffset: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newInteropTestHarness(t).
+				WithLogBackfillDepth(tc.backfillDepth).
+				WithChain(10, nil).
+				Build()
+
+			mock := h.Mock(10)
+			first := h.interop.activationTimestamp + tc.firstOffset
+			require.NoError(t, h.commitVerified(VerifiedResult{
+				Timestamp:   first,
+				L1Inclusion: eth.BlockID{Number: 50, Hash: common.HexToHash("0xL1a")},
+				L2Heads:     map[eth.ChainID]eth.BlockID{mock.id: {Number: 100, Hash: common.HexToHash("0x1")}},
+			}))
+			trackingDB := &mockLogsDBWithState{
+				latestBlock: eth.BlockID{Number: 100, Hash: common.HexToHash("0x1")},
+				hasBlocks:   true,
+			}
+			h.interop.logsDBs[mock.id] = trackingDB
+
+			plan, err := h.interop.buildRewindPlan(first)
+			require.NoError(t, err)
+			require.Nil(t, plan.TargetHeads)
+			require.NoError(t, h.interop.applyRewindPlan(plan))
+			require.Equal(t, 1, trackingDB.clearCalled)
+		})
+	}
+}
+
 func TestInterop_ProgressAndRecord_StaleFrontierL1Waits(t *testing.T) {
 	h := newInteropTestHarness(t). // newInteropTestHarness calls t.Parallel()
 					WithActivation(100).
@@ -1671,24 +1804,24 @@ type mockBlockInfo struct {
 	timestamp  uint64
 }
 
-func (m *mockBlockInfo) Hash() common.Hash                                    { return m.hash }
-func (m *mockBlockInfo) ParentHash() common.Hash                              { return m.parentHash }
-func (m *mockBlockInfo) Coinbase() common.Address                             { return common.Address{} }
-func (m *mockBlockInfo) Root() common.Hash                                    { return common.Hash{} }
-func (m *mockBlockInfo) NumberU64() uint64                                    { return m.number }
-func (m *mockBlockInfo) Time() uint64                                         { return m.timestamp }
-func (m *mockBlockInfo) MixDigest() common.Hash                               { return common.Hash{} }
-func (m *mockBlockInfo) BaseFee() *big.Int                                    { return big.NewInt(1) }
-func (m *mockBlockInfo) BlobBaseFee(chainConfig *params.ChainConfig) *big.Int { return big.NewInt(1) }
-func (m *mockBlockInfo) ExcessBlobGas() *uint64                               { return nil }
-func (m *mockBlockInfo) ReceiptHash() common.Hash                             { return common.Hash{} }
-func (m *mockBlockInfo) GasUsed() uint64                                      { return 0 }
-func (m *mockBlockInfo) GasLimit() uint64                                     { return 30000000 }
-func (m *mockBlockInfo) BlobGasUsed() *uint64                                 { return nil }
-func (m *mockBlockInfo) ParentBeaconRoot() *common.Hash                       { return nil }
-func (m *mockBlockInfo) WithdrawalsRoot() *common.Hash                        { return nil }
-func (m *mockBlockInfo) Extra() []byte                                        { return nil }
-func (m *mockBlockInfo) ID() eth.BlockID                                      { return eth.BlockID{Hash: m.hash, Number: m.number} }
+func (m *mockBlockInfo) Hash() common.Hash                                 { return m.hash }
+func (m *mockBlockInfo) ParentHash() common.Hash                           { return m.parentHash }
+func (m *mockBlockInfo) Coinbase() common.Address                          { return common.Address{} }
+func (m *mockBlockInfo) Root() common.Hash                                 { return common.Hash{} }
+func (m *mockBlockInfo) NumberU64() uint64                                 { return m.number }
+func (m *mockBlockInfo) Time() uint64                                      { return m.timestamp }
+func (m *mockBlockInfo) MixDigest() common.Hash                            { return common.Hash{} }
+func (m *mockBlockInfo) BaseFee() *big.Int                                 { return big.NewInt(1) }
+func (m *mockBlockInfo) BlobBaseFee(*params.ChainConfig) (*big.Int, error) { return big.NewInt(1), nil }
+func (m *mockBlockInfo) ExcessBlobGas() *uint64                            { return nil }
+func (m *mockBlockInfo) ReceiptHash() common.Hash                          { return common.Hash{} }
+func (m *mockBlockInfo) GasUsed() uint64                                   { return 0 }
+func (m *mockBlockInfo) GasLimit() uint64                                  { return 30000000 }
+func (m *mockBlockInfo) BlobGasUsed() *uint64                              { return nil }
+func (m *mockBlockInfo) ParentBeaconRoot() *common.Hash                    { return nil }
+func (m *mockBlockInfo) WithdrawalsRoot() *common.Hash                     { return nil }
+func (m *mockBlockInfo) Extra() []byte                                     { return nil }
+func (m *mockBlockInfo) ID() eth.BlockID                                   { return eth.BlockID{Hash: m.hash, Number: m.number} }
 
 var _ eth.BlockInfo = (*mockBlockInfo)(nil)
 
@@ -2101,8 +2234,8 @@ func (m *mockChainContainer) SetResetCallback(cb cc.ResetCallback) {}
 
 var _ cc.InteropChain = (*mockChainContainer)(nil)
 
-func testLogger() gethlog.Logger {
-	return gethlog.New()
+func testLogger() oplog.Logger {
+	return oplog.New()
 }
 
 // =============================================================================
@@ -2669,8 +2802,8 @@ type errorL1Source struct {
 	err error
 }
 
-func (m *errorL1Source) L1BlockRefByNumber(ctx context.Context, num uint64) (eth.L1BlockRef, error) {
-	return eth.L1BlockRef{}, m.err
+func (m *errorL1Source) L1BlockRefsByNumbers(ctx context.Context, nums []uint64) ([]eth.L1BlockRef, error) {
+	return nil, m.err
 }
 
 // progressInteropCompat replicates the old progressInterop() behavior for test compatibility.
@@ -3274,4 +3407,58 @@ func TestFreezeAllBeforeRewind(t *testing.T) {
 			require.NotEqual(t, "Resume", e.method, "no Resume calls expected when all chains are invalidated")
 		}
 	})
+}
+
+// TestInterop_ProgressAndRecord_L1InconsistencyRewindsWhenChainsNotReady checks
+// the accepted L1 inclusion even when the next frontier is not ready.
+//
+// An L1 reorg resets local-safe below the last verified timestamp. The next
+// round then asks for a timestamp beyond local-safe, so checkChainsReady
+// returns ethereum.NotFound. Before the fix, observeRound returned early on
+// that error and never checked the accepted L1 inclusion. The stale verified
+// head stayed in the database and the engine controller promoted unverified
+// local-safe blocks. See ethereum-optimism/optimism#22845.
+func TestInterop_ProgressAndRecord_L1InconsistencyRewindsWhenChainsNotReady(t *testing.T) {
+	h := newInteropTestHarness(t). // newInteropTestHarness calls t.Parallel()
+					WithActivation(100).
+					WithChain(10, func(m *mockChainContainer) {
+			m.currentL1 = eth.BlockRef{Number: 1000, Hash: common.HexToHash("0xL1")}
+			m.blockAtTimestamp = eth.L2BlockRef{Number: 500, Hash: common.HexToHash("0xL2")}
+		}).
+		Build()
+
+	mock := h.Mock(10)
+	h.interop.verifyFn = func(ts uint64, blocks map[eth.ChainID]eth.BlockID, _ map[eth.ChainID]eth.BlockID, _ *frontierVerificationView) (Result, error) {
+		return Result{Timestamp: ts, L1Inclusion: eth.BlockID{Number: 100}, L2Heads: blocks}, nil
+	}
+	h.interop.cycleVerifyFn = func(ts uint64, blocks map[eth.ChainID]eth.BlockID, _ *frontierVerificationView) (Result, error) {
+		return Result{}, nil
+	}
+
+	for i := 0; i < 2; i++ {
+		_, err := h.interop.progressAndRecord()
+		require.NoError(t, err)
+	}
+	lastTS, ok := h.interop.verifiedDB.LastTimestamp()
+	require.True(t, ok)
+	require.Equal(t, uint64(102), lastTS)
+
+	// The L1 reorg drops the accepted L1 inclusion and pulls local-safe back
+	// below the next frontier timestamp.
+	h.interop.l1Checker = inconsistentL1Checker{}
+	mock.blockAtTimestampErr = ethereum.NotFound
+
+	made, err := h.interop.progressAndRecord()
+	require.NoError(t, err)
+	require.False(t, made, "rewind does not advance the verified timestamp")
+
+	lastTS, ok = h.interop.verifiedDB.LastTimestamp()
+	require.True(t, ok)
+	require.Equal(t, uint64(101), lastTS, "the stale verified entry must be removed")
+
+	pending, err := h.interop.verifiedDB.GetPendingTransition()
+	require.NoError(t, err)
+	require.Nil(t, pending, "WAL cleared after successful rewind")
+
+	require.Empty(t, mock.rewindEngineCalls, "L1 drift rewinds accepted Supernode state only")
 }

@@ -85,10 +85,6 @@ variable "OP_FAUCET_VERSION" {
   default = "${GIT_VERSION}"
 }
 
-variable "OP_INTEROP_MON_VERSION" {
-  default = "${GIT_VERSION}"
-}
-
 
 target "op-node" {
   dockerfile = "ops/docker/op-stack-go/Dockerfile"
@@ -271,19 +267,6 @@ target "op-faucet" {
   tags = [for tag in split(",", IMAGE_TAGS) : "${REGISTRY}/${REPOSITORY}/op-faucet:${tag}"]
 }
 
-target "op-interop-mon" {
-  dockerfile = "ops/docker/op-stack-go/Dockerfile"
-  context = "."
-  args = {
-    GIT_COMMIT = "${GIT_COMMIT}"
-    GIT_DATE = "${GIT_DATE}"
-    OP_INTEROP_MON_VERSION = "${OP_INTEROP_MON_VERSION}"
-  }
-  target = "op-interop-mon-target"
-  platforms = split(",", PLATFORMS)
-  tags = [for tag in split(",", IMAGE_TAGS) : "${REGISTRY}/${REPOSITORY}/op-interop-mon:${tag}"]
-}
-
 // Rust-based images
 
 target "kona-node" {
@@ -334,7 +317,7 @@ target "kona-client" {
   tags = [for tag in split(",", IMAGE_TAGS) : "${REGISTRY}/${REPOSITORY}/kona-client:${tag}"]
 }
 
-target "kona-sp1-proposer" {
+target "op-zk-proposer" {
   dockerfile = "kona/docker/apps/kona_app_generic.dockerfile"
   context = "rust"
   contexts = {
@@ -344,11 +327,11 @@ target "kona-sp1-proposer" {
   args = {
     REPO_LOCATION = "local"
     BUILDER_VARIANT = "contract-abis"
-    BIN_TARGET = "kona-sp1-proposer"
+    BIN_TARGET = "op-zk-proposer"
     BUILD_PROFILE = "release"
   }
   platforms = split(",", PLATFORMS)
-  tags = [for tag in split(",", IMAGE_TAGS) : "${REGISTRY}/${REPOSITORY}/kona-sp1-proposer:${tag}"]
+  tags = [for tag in split(",", IMAGE_TAGS) : "${REGISTRY}/${REPOSITORY}/op-zk-proposer:${tag}"]
 }
 
 target "op-reth" {

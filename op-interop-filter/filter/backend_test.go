@@ -2,16 +2,19 @@ package filter
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum-optimism/optimism/op-core/interop"
+	"github.com/ethereum-optimism/optimism/op-interop-filter/flags"
 	"github.com/ethereum-optimism/optimism/op-interop-filter/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
 
 	messages "github.com/ethereum-optimism/optimism/op-core/interop/messages"
@@ -22,6 +25,7 @@ import (
 const (
 	testExpiryWindow = uint64(100)
 	testChainA       = uint64(900)
+	testChainB       = uint64(901)
 )
 
 // =============================================================================
@@ -160,6 +164,85 @@ func TestBackend_ReorgRecovery_NoErrorIsNotResolvable(t *testing.T) {
 	require.Equal(t, 0, mock.rewindToFinalizedCount)
 }
 
+// pausingIngester blocks the validator's GetExecMsgsAtTimestamp(pauseAt) call
+// until resume is closed, so a test can run recovery mid validation pass.
+type pausingIngester struct {
+	*mockChainIngester
+	pauseAt uint64
+	paused  chan struct{}
+	resume  chan struct{}
+}
+
+func (p *pausingIngester) GetExecMsgsAtTimestamp(timestamp uint64) ([]IncludedMessage, error) {
+	if timestamp == p.pauseAt {
+		close(p.paused)
+		<-p.resume
+	}
+	return p.mockChainIngester.GetExecMsgsAtTimestamp(timestamp)
+}
+
+func TestBackend_ReorgRecovery_DuringValidationPassDoesNotKeepStaleWatermark(t *testing.T) {
+	mock := &pausingIngester{
+		mockChainIngester: newMockChainIngester(),
+		pauseAt:           102,
+		paused:            make(chan struct{}),
+		resume:            make(chan struct{}),
+	}
+	mock.SetLatestTimestamp(100)
+	chains := map[eth.ChainID]ChainIngester{
+		eth.ChainIDFromUInt64(testChainA): mock,
+	}
+	cv := newTestCrossValidator(chains, testExpiryWindow, 100)
+	backend := NewBackend(context.Background(), BackendParams{Logger: testlog.Logger(t, log.LevelCrit), Metrics: metrics.NoopMetrics, Chains: chains, CrossValidator: cv})
+	cv.advanceValidation() // Initialise at timestamp 100
+
+	// Start a pass towards 105 and pause it at 102, after 101 is stored.
+	mock.SetLatestTimestamp(105)
+	passDone := make(chan struct{})
+	go func() {
+		defer close(passDone)
+		cv.advanceValidation()
+	}()
+	select {
+	case <-mock.paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("validation pass never reached timestamp 102")
+	}
+
+	// The ingester detects a reorg; recovery rewinds the logs DB to finalized (100).
+	mock.SetError(ErrorReorg, "reorg")
+	mock.SetLatestTimestamp(100)
+	recovered := make(chan struct{})
+	go func() {
+		defer close(recovered)
+		backend.tryResolveReorgs(context.Background())
+	}()
+	// Recovery blocks on the in-flight pass, so this delay does not change the outcome.
+	select {
+	case <-recovered:
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(mock.resume)
+	<-passDone
+	<-recovered
+
+	require.Nil(t, mock.Error())
+	require.Nil(t, cv.Error())
+	require.False(t, backend.FailsafeEnabled())
+	ts, ok := cv.CrossValidatedTimestamp()
+	require.True(t, ok)
+	require.Equal(t, uint64(100), ts, "watermark must not keep progress from before the rewind")
+
+	// Canonical blocks are re-ingested; validation resumes from the reset watermark.
+	mock.pauseAt = 0
+	mock.SetLatestTimestamp(101)
+	cv.advanceValidation()
+	ts, ok = cv.CrossValidatedTimestamp()
+	require.True(t, ok)
+	require.Equal(t, uint64(101), ts, "validation must resume from 100")
+}
+
 func TestBackend_Ready(t *testing.T) {
 	// No chains = not ready
 	backend := newTestBackend()
@@ -182,6 +265,145 @@ func TestBackend_CheckAccessList_SupportLegacyCheckAccessListFormat(t *testing.T
 
 	err := backend.CheckAccessList(context.Background(), nil, safety.LocalUnsafe, makeExecDescriptor(0, 150, 0))
 	require.NoError(t, err)
+}
+
+func newTestBackendWithMockValidator(chainID uint64) (*Backend, *mockCrossValidator) {
+	return newTestBackendWithMaxAccessEntries(chainID, 0)
+}
+
+func newTestBackendWithMaxAccessEntries(chainID uint64, maxAccessEntries int) (*Backend, *mockCrossValidator) {
+	cv := &mockCrossValidator{}
+	return NewBackend(context.Background(), BackendParams{
+		Logger:           testlog.Logger(&testing.T{}, log.LevelCrit),
+		Metrics:          metrics.NoopMetrics,
+		Chains:           map[eth.ChainID]ChainIngester{eth.ChainIDFromUInt64(chainID): newMockChainIngester()},
+		CrossValidator:   cv,
+		MaxAccessEntries: maxAccessEntries,
+	}), cv
+}
+
+// validAccess builds an encodable access entry on testChainA.
+func validAccess(timestamp, blockNum uint64, logIdx uint32) messages.Access {
+	checksum := messages.ChecksumArgs{
+		BlockNumber: blockNum,
+		LogIndex:    logIdx,
+		Timestamp:   timestamp,
+		ChainID:     eth.ChainIDFromUInt64(testChainA),
+	}.Checksum()
+	return makeAccess(testChainA, timestamp, blockNum, logIdx, checksum)
+}
+
+// A repeated entry must not cost a block-record read per copy.
+func TestBackend_CheckAccessList_ValidatesRepeatedEntryOnce(t *testing.T) {
+	backend, cv := newTestBackendWithMockValidator(testChainA)
+	access := validAccess(100, 10, 0)
+	accesses := make([]messages.Access, flags.DefaultMaxAccessEntries)
+	for i := range accesses {
+		accesses[i] = access
+	}
+
+	err := backend.CheckAccessList(context.Background(), messages.EncodeAccessList(accesses),
+		safety.LocalUnsafe, makeExecDescriptor(testChainA, 150, 0))
+	require.NoError(t, err)
+	require.Equal(t, 1, cv.validateCalls)
+}
+
+func TestBackend_CheckAccessList_DistinctEntriesAllValidated(t *testing.T) {
+	backend, cv := newTestBackendWithMockValidator(testChainA)
+	accesses := []messages.Access{
+		validAccess(100, 10, 0),
+		validAccess(100, 10, 1),
+		validAccess(100, 10, 0),
+		validAccess(101, 11, 0),
+	}
+
+	err := backend.CheckAccessList(context.Background(), messages.EncodeAccessList(accesses),
+		safety.LocalUnsafe, makeExecDescriptor(testChainA, 150, 0))
+	require.NoError(t, err)
+	require.Equal(t, 3, cv.validateCalls)
+}
+
+func TestBackend_CheckAccessList_RejectsTooManyEntriesBeforeValidating(t *testing.T) {
+	backend, cv := newTestBackendWithMaxAccessEntries(testChainA, 2)
+	exec := makeExecDescriptor(testChainA, 150, 0)
+
+	atCap := []messages.Access{validAccess(100, 10, 0), validAccess(100, 10, 1)}
+	require.NoError(t, backend.CheckAccessList(context.Background(), messages.EncodeAccessList(atCap), safety.LocalUnsafe, exec))
+	require.Equal(t, 2, cv.validateCalls)
+
+	cv.validateCalls = 0
+	distinct := []messages.Access{atCap[0], atCap[1], validAccess(100, 10, 2)}
+	err := backend.CheckAccessList(context.Background(), messages.EncodeAccessList(distinct), safety.LocalUnsafe, exec)
+	require.ErrorIs(t, err, ErrTooManyAccessEntries)
+	require.Equal(t, interop.GetErrorCode(errors.New("unknown")), interop.GetErrorCode(err))
+
+	// Repeats count towards the cap: they have no use, and only inflate the request.
+	repeated := []messages.Access{validAccess(100, 10, 0), validAccess(100, 10, 0), validAccess(100, 10, 0)}
+	err = backend.CheckAccessList(context.Background(), messages.EncodeAccessList(repeated), safety.LocalUnsafe, exec)
+	require.ErrorIs(t, err, ErrTooManyAccessEntries)
+	require.Zero(t, cv.validateCalls)
+}
+
+func TestBackend_DefaultsMaxAccessEntries(t *testing.T) {
+	backend, _ := newTestBackendWithMockValidator(testChainA)
+	require.Equal(t, flags.DefaultMaxAccessEntries, backend.maxAccessEntries)
+}
+
+// The caller (op-reth) gives up after a timeout; the filter must stop working for it too.
+func TestBackend_CheckAccessList_StopsWhenContextCancelled(t *testing.T) {
+	backend, cv := newTestBackendWithMockValidator(testChainA)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cv.onValidate = cancel
+	accesses := []messages.Access{
+		validAccess(100, 10, 0),
+		validAccess(100, 10, 1),
+		validAccess(100, 10, 2),
+	}
+
+	err := backend.CheckAccessList(ctx, messages.EncodeAccessList(accesses),
+		safety.LocalUnsafe, makeExecDescriptor(testChainA, 150, 0))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, cv.validateCalls)
+}
+
+// checkMetrics records the outcome metrics of CheckAccessList.
+type checkMetrics struct {
+	metrics.Metricer
+	checks     []bool
+	rejections []string
+	cancelled  int
+}
+
+func (m *checkMetrics) RecordCheckAccessList(success bool) { m.checks = append(m.checks, success) }
+func (m *checkMetrics) RecordCheckAccessListRejection(r string) {
+	m.rejections = append(m.rejections, r)
+}
+func (m *checkMetrics) RecordCheckAccessListCancelled()         { m.cancelled++ }
+func (m *checkMetrics) RecordCheckAccessListDuration(_ float64) {}
+
+// A request the caller gave up on got no answer, so it is neither a failed check nor a rejection.
+func TestBackend_CheckAccessList_CancellationIsNotAFailedCheck(t *testing.T) {
+	m := &checkMetrics{Metricer: metrics.NoopMetrics}
+	cv := &mockCrossValidator{}
+	backend := NewBackend(context.Background(), BackendParams{
+		Logger:         testlog.Logger(&testing.T{}, log.LevelCrit),
+		Metrics:        m,
+		Chains:         map[eth.ChainID]ChainIngester{eth.ChainIDFromUInt64(testChainA): newMockChainIngester()},
+		CrossValidator: cv,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cv.onValidate = cancel
+	accesses := []messages.Access{validAccess(100, 10, 0), validAccess(100, 10, 1)}
+
+	err := backend.CheckAccessList(ctx, messages.EncodeAccessList(accesses),
+		safety.LocalUnsafe, makeExecDescriptor(testChainA, 150, 0))
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, m.checks)
+	require.Empty(t, m.rejections)
+	require.Equal(t, 1, m.cancelled)
 }
 
 // =============================================================================

@@ -14,7 +14,8 @@ Thanks for taking the time to contribute! ❤️
     - [Content Guidelines](#content-guidelines)
     - [Shared snippets](#shared-snippets)
     - [Local Testing](#local-testing)
-    - [Nav and redirect lint](#nav-and-redirect-lint)
+    - [Docs lints](#docs-lints)
+    - [Documenting unreleased changes](#documenting-unreleased-changes)
   - [Pull Request Process](#pull-request-process)
     - [Before Submitting](#before-submitting)
     - [Submission Guidelines](#submission-guidelines)
@@ -36,15 +37,15 @@ All contributions, pull requests, and issues should be in English at this time.
 - Basic knowledge of Git and GitHub
 - Familiarity with Markdown
 - Understanding of technical documentation principles
-- Node.js and npm installed
+- [mise](https://mise.jdx.dev) installed, then `mise install bun just` from the monorepo root
 
 ### Development Setup
-1. Install [pnpm](https://pnpm.io/installation)
-2. Run `pnpm i` to install dependencies
-3. Run `pnpm dev` to start development server
-4. Visit [localhost:3000](http://localhost:3000)
+1. From the monorepo root, run `just public-docs` to start the development server
+2. Visit [localhost:3000](http://localhost:3000)
 
 You can now start changing content and see the website updated live each time you save a new file. 🤓
+
+`just public-docs` installs the docs dependencies with `bun install` and runs the [Mintlify CLI](https://www.mintlify.com/docs/installation) (pinned in `package.json`) on the `bun` pinned in `mise.toml`, so it needs no Node. From `docs/public-docs`, `bun run dev` does the same once dependencies are installed. Pass extra `mint dev` flags through, e.g. `just public-docs --port 3333`.
 
 ## Contributing Process
 
@@ -109,15 +110,16 @@ prose that ought to read differently per audience.
 
 ### Local Testing
 
-Follow these [docs](https://www.mintlify.com/docs/installation) for local changes.
+Preview local changes with `just public-docs` (see [Development Setup](#development-setup)).
 
-### Nav and redirect lint
+### Docs lints
 
-`docs.json` (navigation + redirects) is a guarded artifact. Two deterministic
-checks apply to every change that touches `docs/public-docs/`. They are enforced
-by a [Mintlify automation](https://www.mintlify.com/docs/automations) that runs
-on content updates and proposes review-gated fixes, and they should be run
-locally before pushing (see below):
+Three deterministic checks apply to every change that touches
+`docs/public-docs/`. The first two guard `docs.json` (navigation + redirects);
+the third guards the generated component reference. They run in CI on every
+docs pull request (the CI job is tracked in
+[ethereum-optimism/solutions#1518](https://github.com/ethereum-optimism/solutions/issues/1518);
+until it lands, running them locally before pushing is the gate):
 
 - **Nav validator** (`scripts/lint/validate-nav.ts`): every `.mdx` on disk must
   be reachable from `docs.json` navigation or explicitly allowlisted in
@@ -128,17 +130,28 @@ locally before pushing (see below):
   [Redirects Guide](REDIRECTS_GUIDE.md)); no chained redirects; no redirects to
   non-existent targets; no duplicate redirect sources; no redirect source that
   shadows a live page; no internal links to non-existent paths.
+- **Reference lint** (`scripts/lint/validate-reference.ts`): enforces the
+  [Component reference](https://docs.optimism.io/op-stack/contribute/content-guide#component-reference)
+  convention. Every page under the top-level `reference/` directory opens with a generated
+  `DO NOT EDIT` header (hand-written content belongs in a guide); every
+  `<Unreleased>` callout names a covered component and a valid version if
+  any (a callout whose release has since been tagged is a warning here and a
+  failure in the weekly CI sweep, which runs the lint with `--strict`, so
+  the callout gets removed); every tag in a generator manifest is a real git
+  tag.
 
 Run them locally before pushing:
 
 ```bash
-# from docs/public-docs (uses the tsx devDependency)
-pnpm lint:nav
-pnpm lint:redirects
+# from docs/public-docs
+bun run lint:nav
+bun run lint:redirects
+bun run lint:reference
 
-# or from the monorepo root with bun (zero-dependency)
+# or from the monorepo root
 bun docs/public-docs/scripts/lint/validate-nav.ts
 bun docs/public-docs/scripts/lint/validate-redirects.ts
+bun docs/public-docs/scripts/lint/validate-reference.ts
 ```
 
 Violations that pre-date the checks are grandfathered in
@@ -148,6 +161,16 @@ entry in the same PR (a stale entry fails the check). Never add a baseline entry
 to silence a new violation — add the missing redirect or nav entry instead;
 the allowlist is reserved for pages that are deliberately unlisted, with the
 reason recorded.
+
+### Documenting unreleased changes
+
+The site deploys from `develop`; components ship from release tags. When a
+component PR changes behavior, update the hand-written guide in the same PR
+and wrap the changed statement in `<Unreleased component="…" />` (add
+`version="…"` if the release is already known; see `snippets/unreleased.mdx`).
+Do not touch generated reference pages; they regenerate at the next finalized
+tag, and the `develop` version regenerates on every merge. Full rules:
+[Component reference › Documenting unreleased changes](https://docs.optimism.io/op-stack/contribute/content-guide#documenting-unreleased-changes).
 
 ## Pull Request Process
 

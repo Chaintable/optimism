@@ -61,11 +61,10 @@ func TestHoloceneFrames(gt *testing.T) {
 
 		blocks := []uint{1, 2, 3}
 		targetHeadNumber := 3
-		for bigs.Uint64Strict(env.Engine.L2Chain().CurrentBlock().Number) < uint64(targetHeadNumber) {
+		for bigs.Uint64Strict(env.Engine.LatestHeader(t).Number) < uint64(targetHeadNumber) {
 			env.Sequencer.ActL2StartBlock(t)
 			// Send an L2 tx
 			env.Alice.L2.ActResetTxOpts(t)
-			env.Alice.L2.ActSetTxToAddr(&env.Dp.Addresses.Bob)
 			env.Alice.L2.ActMakeTx(t)
 			env.Engine.ActL2IncludeTx(env.Alice.Address())(t)
 			env.Sequencer.ActL2EndBlock(t)
@@ -128,14 +127,14 @@ func TestHoloceneFrames(gt *testing.T) {
 		matrix.AddTestCase(
 			fmt.Sprintf("HonestClaim-%s", ordering.name),
 			ordering,
-			helpers.NewForkMatrix(helpers.Granite, helpers.LatestFork),
+			append(helpers.NewForkMatrix(helpers.Granite), helpers.LatestTwoForks...),
 			runHoloceneDerivationTest,
 			helpers.ExpectNoError(),
 		)
 		matrix.AddTestCase(
 			fmt.Sprintf("JunkClaim-%s", ordering.name),
 			ordering,
-			helpers.NewForkMatrix(helpers.Granite, helpers.LatestFork),
+			append(helpers.NewForkMatrix(helpers.Granite), helpers.LatestTwoForks...),
 			runHoloceneDerivationTest,
 			helpers.ExpectError(helpers.ErrClaimNotValid),
 			helpers.WithL2Claim(common.HexToHash("0xdeadbeef")),
