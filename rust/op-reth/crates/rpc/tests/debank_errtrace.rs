@@ -1,4 +1,4 @@
-//! Regression tests for failed-parent DeBank traces.
+//! Regression tests for failed-parent `DeBank` traces.
 
 use alloy_primitives::{Address, B256 as H256};
 use reth_optimism_rpc::debank::{DebankTrace, build_debank_traces};
@@ -11,7 +11,7 @@ use std::cell::RefCell;
 
 const PARENT_CALL_FAILED_ERROR: &str = "parent call failed";
 
-fn addr(byte: u8) -> Address {
+const fn addr(byte: u8) -> Address {
     Address::repeat_byte(byte)
 }
 
